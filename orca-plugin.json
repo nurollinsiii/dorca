@@ -1,0 +1,246 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "agent-relay",
+  "name": "Agent Relay",
+  "version": "0.1.0",
+  "author": {
+    "name": "Carlos Manuel Díaz",
+    "url": "https://github.com/CarlosManuelDiaz"
+  },
+  "repository": "https://github.com/CarlosManuelDiaz/agent-relay",
+  "description": "Clean sequential handoff loop for coding agents using Git and short .relay.md contracts: Plan with edge cases, Implement in a clean session, Read-Only Review with Scope Drift detection and structured counterexamples, optional Auto-Review on Done, capped 1-click Fix, and Human Gate with Commit Handoff.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "relay-contract",
+        "title": "Agent Relay",
+        "extensions": [".relay.md"],
+        "priority": "default",
+        "entry": "src/editor/index.html"
+      },
+      {
+        "id": "relay-markdown",
+        "title": "Agent Relay",
+        "extensions": [".md"],
+        "priority": "option",
+        "entry": "src/editor/index.html"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "new-relay-contract",
+        "title": "New Relay Contract",
+        "extension": ".relay.md",
+        "template": "templates/default.relay.md"
+      }
+    ],
+    "panels": [
+      {
+        "id": "agent-relay",
+        "title": "Agent Relay",
+        "icon": "agent",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agentRelay.openPanel",
+        "title": "Agent Relay: Focus Pipeline Panel",
+        "when": "global"
+      },
+      {
+        "id": "agentRelay.newContract",
+        "title": "Agent Relay: Create Relay Contract (.relay.md)",
+        "when": "workspace"
+      },
+      {
+        "id": "agentRelay.runImplement",
+        "title": "Agent Relay: Run Implement Phase",
+        "when": "workspace"
+      },
+      {
+        "id": "agentRelay.runReview",
+        "title": "Agent Relay: Run Read-Only Review",
+        "when": "workspace"
+      },
+      {
+        "id": "agentRelay.fixCounterexample",
+        "title": "Agent Relay: Convert Counterexample & Fix",
+        "when": "workspace"
+      },
+      {
+        "id": "agentRelay.accept",
+        "title": "Agent Relay: Accept Relay Contract",
+        "when": "workspace"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
+    ],
+    "hooks": [
+      { "event": "agent.tool.before", "onError": "pass" },
+      { "event": "agent.launch.before", "onError": "pass" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "relay-phase",
+        "text": "Relay: Idle",
+        "icon": "agent",
+        "tone": "neutral",
+        "tooltip": "Agent Relay: Active contract phase",
+        "command": "agentRelay.openPanel"
+      }
+    ],
+    "settings": [
+      {
+        "key": "defaultImplementerHarness",
+        "title": "Default Implementer Harness",
+        "description": "Agent CLI used for clean Implement and Fix turns.",
+        "type": "string",
+        "default": "antigravity",
+        "enum": ["antigravity", "claude", "codex", "gemini", "cursor", "opencode", "custom"],
+        "enumLabels": [
+          "Antigravity (agy)",
+          "Claude Code",
+          "Codex",
+          "Gemini CLI",
+          "Cursor CLI",
+          "OpenCode",
+          "Custom CLI"
+        ]
+      },
+      {
+        "key": "defaultImplementerModel",
+        "title": "Default Implementer Model",
+        "description": "Model ID passed to the Implementer harness (leave blank to use harness default).",
+        "type": "string",
+        "default": "claude-sonnet-5-5-high",
+        "placeholder": "e.g. claude-sonnet-5-5-high"
+      },
+      {
+        "key": "defaultImplementerEffort",
+        "title": "Default Implementer Effort",
+        "description": "Reasoning effort for the Implementer model when supported.",
+        "type": "string",
+        "default": "high",
+        "enum": ["default", "low", "medium", "high", "xhigh", "max"],
+        "enumLabels": ["Harness Default", "Low", "Medium", "High", "XHigh", "Max"]
+      },
+      {
+        "key": "defaultReviewerHarness",
+        "title": "Default Reviewer Harness",
+        "description": "Agent CLI used for Read-Only Review turns.",
+        "type": "string",
+        "default": "antigravity",
+        "enum": ["antigravity", "claude", "codex", "gemini", "cursor", "opencode", "custom"],
+        "enumLabels": [
+          "Antigravity (agy)",
+          "Claude Code",
+          "Codex",
+          "Gemini CLI",
+          "Cursor CLI",
+          "OpenCode",
+          "Custom CLI"
+        ]
+      },
+      {
+        "key": "defaultReviewerModel",
+        "title": "Default Reviewer Model",
+        "description": "Model ID passed to the Reviewer harness (recommended: a different model family than the Implementer).",
+        "type": "string",
+        "default": "gemini-4-hydrogen-high",
+        "placeholder": "e.g. gemini-4-hydrogen-high"
+      },
+      {
+        "key": "defaultReviewerEffort",
+        "title": "Default Reviewer Effort",
+        "description": "Reasoning effort for the Reviewer model when supported.",
+        "type": "string",
+        "default": "high",
+        "enum": ["default", "low", "medium", "high", "xhigh", "max"],
+        "enumLabels": ["Harness Default", "Low", "Medium", "High", "XHigh", "Max"]
+      },
+      {
+        "key": "defaultImplementMode",
+        "title": "Default Implement Execution Mode",
+        "description": "Run Implement turns in an Orca Interactive Tab or in the background via Headless JSON.",
+        "type": "string",
+        "default": "interactive",
+        "enum": ["interactive", "headless"],
+        "enumLabels": ["Interactive Tab (default)", "Headless JSON (background)"]
+      },
+      {
+        "key": "defaultReviewMode",
+        "title": "Default Review Execution Mode",
+        "description": "Run Read-Only Review in background Headless JSON or an Orca Interactive Tab.",
+        "type": "string",
+        "default": "headless",
+        "enum": ["headless", "interactive"],
+        "enumLabels": ["Headless JSON (background)", "Interactive Tab"]
+      },
+      {
+        "key": "defaultAutoReviewOnDone",
+        "title": "Auto-Review on Implement Done",
+        "description": "Default for new contracts: automatically run tests + Review when an interactive Implement/Fix tab finishes.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "defaultMaxFixRounds",
+        "title": "Default Max Fix Rounds",
+        "description": "Maximum remediation rounds before forcing a Human Gate decision.",
+        "type": "string",
+        "default": "1",
+        "enum": ["0", "1", "2"],
+        "enumLabels": ["0 (no auto-fix rounds)", "1 (recommended)", "2"]
+      },
+      {
+        "key": "customCommandTemplate",
+        "title": "Custom CLI Command Template",
+        "description": "Command template for the 'custom' harness. Placeholders: {promptFile}, {model}, {effort}, {mode}.",
+        "type": "string",
+        "default": "",
+        "placeholder": "my-agent --prompt-file {promptFile} --model {model}"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:read" },
+    { "kind": "notifications:show" }
+  ],
+  "icon": "assets/agent-relay-icon.png",
+  "cover": {
+    "path": "assets/agent-relay-cover.png",
+    "alt": "Agent Relay — Git and .relay.md sequential handoff loop for Plan, Implement, Read-Only Review, Fix, and Human Gate."
+  },
+  "screenshots": [
+    {
+      "path": "assets/agent-relay-showcase-dark.png",
+      "alt": "Agent Relay Custom Contract Editor and Sidebar Panel running in Orca dark mode with cross-model Implementer and Reviewer routing.",
+      "caption": "Custom .relay.md Contract Editor + Live Sidebar Pipeline Panel with Cross-Model Implementer/Reviewer Routing.",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/agent-relay-editor-dark.png",
+      "alt": "Agent Relay visual .relay.md editor showing Auto-Review toggle, Implementer and Reviewer routing, Goal, Scope, and Edge Cases.",
+      "caption": "Visual .relay.md Contract Editor — Dual-Agent Configuration, Goal, Scope & Edge Cases.",
+      "theme": "dark"
+    }
+  ]
+}

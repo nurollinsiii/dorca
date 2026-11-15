@@ -1,0 +1,856 @@
+import { execFile } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import type { RelayContract, ReviewVerdict } from './relay-format'
+import {
+  extractModelEffortSuffix,
+  hasUnsafeTemplateShellMeta,
+  sanitizeMultilineOutput,
+  sanitizeUntrustedText,
+  tokenizeCommandLine,
+  validateEffortLevel,
+  validateHarnessId,
+  validateModelId,
+  type EffortLevel,
+  type HarnessId
+} from './security'
+
+export type RelayTurnRole = 'implement' | 'review' | 'fix'
+
+export interface ModelOption {
+  id: string
+  label: string
+}
+
+export interface HarnessInfo {
+  id: HarnessId
+  label: string
+  installed: boolean
+  executablePath: string | null
+  supportsLaunchModelFlag: boolean
+  supportsEffortFlag: boolean
+  supportsHeadlessJson: boolean
+}
+
+export interface ResolvedExecutable {
+  command: string
+  prefixArgs: string[]
+  rawPath: string
+}
+
+export const REVIEW_VERDICT_MARKER_START = '<<<AGENT_RELAY_VERDICT_JSON'
+export const REVIEW_VERDICT_MARKER_END = '>>>'
+
+export const REVIEW_VERDICT_JSON_SCHEMA = JSON.stringify({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    verdict: { type: 'string', enum: ['PASS', 'FAIL'] },
+    summary: { type: 'string' },
+    evidence: { type: 'string' },
+    counterexample: {
+      type: ['object', 'null'],
+      additionalProperties: false,
+      properties: {
+        input: { type: 'string' },
+        expected: { type: 'string' },
+        actual: { type: 'string' },
+        fileHint: { type: 'string' }
+      },
+      required: ['input', 'expected', 'actual', 'fileHint']
+    }
+  },
+  required: ['verdict', 'summary', 'evidence']
+})
+
+const HARNESS_META: Record<
+  HarnessId,
+  {
+    label: string
+    binaries: string[]
+    supportsLaunchModelFlag: boolean
+    supportsEffortFlag: boolean
+    supportsHeadlessJson: boolean
+  }
+> = {
+  antigravity: {
+    label: 'Antigravity (agy)',
+    binaries: ['agy'],
+    supportsLaunchModelFlag: true,
+    supportsEffortFlag: true,
+    supportsHeadlessJson: true
+  },
+  claude: {
+    label: 'Claude Code',
+    binaries: ['claude'],
+    supportsLaunchModelFlag: true,
+    supportsEffortFlag: true,
+    supportsHeadlessJson: true
+  },
+  codex: {
+    label: 'Codex',
+    binaries: ['codex'],
+    supportsLaunchModelFlag: true,
+    supportsEffortFlag: true,
+    supportsHeadlessJson: true
+  },
+  gemini: {
+    label: 'Gemini CLI',
+    binaries: ['gemini'],
+    // Orca's gemini launch catalog does not advertise supportsWorkerLaunchPreferences;
+    // our worker injects -m and --approval-mode via agent.launch.before when needed.
+    supportsLaunchModelFlag: false,
+    supportsEffortFlag: false,
+    supportsHeadlessJson: true
+  },
+  cursor: {
+    label: 'Cursor CLI',
+    binaries: ['cursor-agent', 'cursor'],
+    supportsLaunchModelFlag: true,
+    supportsEffortFlag: false,
+    supportsHeadlessJson: true
+  },
+  opencode: {
+    label: 'OpenCode',
+    binaries: ['opencode', 'opencode2'],
+    supportsLaunchModelFlag: true,
+    supportsEffortFlag: false,
+    supportsHeadlessJson: true
+  },
+  custom: {
+    label: 'Custom CLI',
+    binaries: [],
+    supportsLaunchModelFlag: false,
+    supportsEffortFlag: false,
+    supportsHeadlessJson: true
+  }
+}
+
+export const CURATED_MODELS_BY_HARNESS: Record<HarnessId, ModelOption[]> = {
+  antigravity: [
+    { id: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)' },
+    { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+    { id: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)' },
+    { id: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)' },
+    { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' },
+    { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)' }
+  ],
+  gemini: [
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+    { id: 'gemini-3-pro-preview', label: 'Gemini 3 Pro Preview' },
+    { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' }
+  ],
+  claude: [
+    { id: 'sonnet', label: 'Claude Sonnet' },
+    { id: 'opus', label: 'Claude Opus' },
+    { id: 'fable', label: 'Claude Fable' }
+  ],
+  codex: [
+    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
+    { id: 'gpt-5-codex', label: 'GPT-5 Codex' }
+  ],
+  cursor: [
+    { id: 'auto', label: 'Auto' },
+    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
+    { id: 'claude-opus-4-8', label: 'Claude Opus 4.8' }
+  ],
+  opencode: [],
+  custom: []
+}
+
+/**
+ * Builds a complete environment for child CLI processes inside Orca's stripped `trusted-worker`
+ * runtime, restoring `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, and common tool paths.
+ */
+export function buildCliEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  let homeDir = ''
+  try {
+    homeDir = os.homedir() || env.USERPROFILE || env.HOME || ''
+  } catch {
+    homeDir = env.USERPROFILE || env.HOME || ''
+  }
+
+  if (homeDir) {
+    if (!env.HOME) env.HOME = homeDir
+    if (process.platform === 'win32') {
+      if (!env.USERPROFILE) env.USERPROFILE = homeDir
+      if (!env.APPDATA) env.APPDATA = path.join(homeDir, 'AppData', 'Roaming')
+      if (!env.LOCALAPPDATA) env.LOCALAPPDATA = path.join(homeDir, 'AppData', 'Local')
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const extraDirs = [
+      'C:\\Program Files\\Git\\cmd',
+      'C:\\Program Files\\nodejs',
+      homeDir ? path.join(homeDir, 'AppData', 'Local', 'agy', 'bin') : '',
+      homeDir ? path.join(homeDir, 'AppData', 'Roaming', 'npm') : '',
+      homeDir ? path.join(homeDir, 'AppData', 'Local', 'Programs', 'orca', 'resources', 'bin') : ''
+    ].filter(Boolean)
+
+    let currentPath = env.PATH || env.Path || ''
+    for (const dir of extraDirs) {
+      if (existsSync(dir) && !currentPath.toLowerCase().includes(dir.toLowerCase())) {
+        currentPath = currentPath ? `${currentPath};${dir}` : dir
+      }
+    }
+    if (currentPath) {
+      env.PATH = currentPath
+      env.Path = currentPath
+    }
+  }
+
+  return env
+}
+
+/**
+ * Resolves an npm `.cmd` shim on Windows into `[node.exe, script.js]` so `execFile` never
+ * needs `shell: true` or trips over `.ps1` ExecutionPolicy restrictions.
+ */
+export function resolveWindowsCmdShim(
+  cmdPath: string,
+  env: NodeJS.ProcessEnv = buildCliEnv()
+): ResolvedExecutable | null {
+  try {
+    const content = readFileSync(cmdPath, 'utf8')
+    const cmdDir = path.dirname(cmdPath)
+    // Match both standard npm bin shims (`"%dp0%\...\cli.js"`) and Node's npm.cmd / npx.cmd
+    // (`SET "NPM_CLI_JS=%~dp0\node_modules\npm\bin\npm-cli.js"`).
+    const match =
+      content.match(/"%dp0%\\([^"]+\.(?:c?m?js))"/i) ??
+      content.match(/SET\s+"(?:NPM|NPX)_CLI_JS=%~dp0\\([^"\r\n]+\.(?:c?m?js))"/i)
+    if (match && match[1]) {
+      const targetScript = path.resolve(cmdDir, match[1].replace(/\\/g, path.sep))
+      if (existsSync(targetScript)) {
+        const bundledNode = path.join(cmdDir, 'node.exe')
+        const nodeCmd = existsSync(bundledNode)
+          ? bundledNode
+          : resolveBinaryDirect('node', env)?.command ?? 'node'
+        return {
+          command: nodeCmd,
+          prefixArgs: [targetScript],
+          rawPath: cmdPath
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable shim
+  }
+  return null
+}
+
+function resolveBinaryDirect(
+  commandName: string,
+  env: NodeJS.ProcessEnv = process.env
+): ResolvedExecutable | null {
+  const pathEnv = env.PATH || env.Path || ''
+  if (!pathEnv) return null
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean)
+  const isWin = process.platform === 'win32'
+  const suffixes = isWin ? ['.exe', '.cmd', '.bat', '.ps1', ''] : ['']
+
+  for (const dir of dirs) {
+    for (const suffix of suffixes) {
+      const candidate = path.join(dir, `${commandName}${suffix}`)
+      if (!existsSync(candidate)) continue
+      if (isWin && suffix === '.cmd') {
+        const shim = resolveWindowsCmdShim(candidate, env)
+        if (shim) return shim
+        // Fall through to report raw `.cmd` path (callers can handle or prefer `.exe`)
+        return { command: candidate, prefixArgs: [], rawPath: candidate }
+      }
+      if (isWin && suffix === '.ps1') {
+        // Avoid invoking .ps1 directly with CreateProcess; try paired .cmd shim first
+        const pairedCmd = path.join(dir, `${commandName}.cmd`)
+        if (existsSync(pairedCmd)) {
+          const shim = resolveWindowsCmdShim(pairedCmd, env)
+          if (shim) return shim
+        }
+        continue
+      }
+      return { command: candidate, prefixArgs: [], rawPath: candidate }
+    }
+  }
+  return null
+}
+
+/**
+ * Resolves an executable on PATH, handling Windows `.exe` and npm `.cmd`/`.ps1` wrappers cleanly.
+ */
+export function resolveExecutableOnPath(
+  commandName: string,
+  env: NodeJS.ProcessEnv = buildCliEnv()
+): ResolvedExecutable | null {
+  return resolveBinaryDirect(commandName, env)
+}
+
+/**
+ * Detects which supported agent harnesses are currently installed on this machine.
+ */
+export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv()): HarnessInfo[] {
+  const order: HarnessId[] = [
+    'antigravity',
+    'gemini',
+    'claude',
+    'codex',
+    'cursor',
+    'opencode',
+    'custom'
+  ]
+  return order.map((id) => {
+    const meta = HARNESS_META[id]
+    let resolved: ResolvedExecutable | null = null
+    for (const bin of meta.binaries) {
+      resolved = resolveExecutableOnPath(bin, env)
+      if (resolved) break
+    }
+    return {
+      id,
+      label: meta.label,
+      installed: id === 'custom' ? true : Boolean(resolved),
+      executablePath: resolved?.rawPath ?? null,
+      supportsLaunchModelFlag: meta.supportsLaunchModelFlag,
+      supportsEffortFlag: meta.supportsEffortFlag,
+      supportsHeadlessJson: meta.supportsHeadlessJson
+    }
+  })
+}
+
+/**
+ * Parses `agy models` stdout (`slug\tDisplay Name`) into sorted unique ModelOptions.
+ */
+export function parseAgyModelsOutput(stdout: string): ModelOption[] {
+  const out: ModelOption[] = []
+  const seen = new Set<string>()
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('Fetching ')) continue
+    const tabIdx = line.indexOf('\t')
+    const idRaw = tabIdx >= 0 ? line.slice(0, tabIdx) : line.split(/\s+/)[0] ?? ''
+    const labelRaw = tabIdx >= 0 ? line.slice(tabIdx + 1) : idRaw
+    const id = validateModelId(idRaw)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({
+      id,
+      label: sanitizeUntrustedText(labelRaw, 80) || id
+    })
+  }
+  return out
+}
+
+export type AgyModelsRunner = (
+  exe: ResolvedExecutable,
+  signal?: AbortSignal
+) => Promise<string | null>
+
+let customAgyModelsRunnerForTests: AgyModelsRunner | null = null
+
+export function setAgyModelsRunnerForTests(runner: AgyModelsRunner | null): void {
+  customAgyModelsRunnerForTests = runner
+}
+
+/**
+ * Discovers available models for a harness (`agy models` for Antigravity, curated fallback otherwise).
+ */
+export async function discoverModelsForHarness(
+  harness: HarnessId,
+  signal?: AbortSignal,
+  env: NodeJS.ProcessEnv = buildCliEnv()
+): Promise<ModelOption[]> {
+  if (harness === 'antigravity') {
+    const exe = resolveExecutableOnPath('agy', env)
+    if (customAgyModelsRunnerForTests) {
+      const out = await customAgyModelsRunnerForTests(
+        exe ?? { command: 'agy', prefixArgs: [], rawPath: 'agy' },
+        signal
+      )
+      if (out) {
+        const parsed = parseAgyModelsOutput(out)
+        if (parsed.length > 0) return parsed
+      }
+    } else if (exe && !process.env.NODE_TEST_CONTEXT) {
+      const stdout = await new Promise<string | null>((resolve) => {
+        execFile(
+          exe.command,
+          [...exe.prefixArgs, 'models'],
+          {
+            env,
+            timeout: 8000,
+            maxBuffer: 1024 * 1024,
+            signal,
+            windowsHide: true
+          },
+          (err, outText) => {
+            if (err && !outText) {
+              resolve(null)
+              return
+            }
+            resolve(outText)
+          }
+        )
+      })
+      if (stdout) {
+        const parsed = parseAgyModelsOutput(stdout)
+        if (parsed.length > 0) return parsed
+      }
+    }
+  }
+
+  return [...(CURATED_MODELS_BY_HARNESS[harness] ?? [])]
+}
+
+export interface TurnPromptBuildOptions {
+  role: RelayTurnRole
+  contract: RelayContract
+  contractRelativePath: string
+  gitDiff?: string
+  scopeDriftFiles?: readonly string[]
+  testExitCode?: number | null
+  testOutput?: string
+}
+
+/**
+ * Generates the concise turn handoff file written to `.orca/relay/<id>.turn.md`.
+ * Keeps long context (git diff, tests, contract) on disk so Windows CLI invocation only passes
+ * a short, quote-free pointer argument.
+ */
+export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): string {
+  const { contract, role } = options
+  const scopeList =
+    contract.scope.length > 0
+      ? contract.scope.map((s) => `- ${s}`).join('\n')
+      : '- (none specified)'
+  const edgeCaseList =
+    contract.edgeCases.length > 0
+      ? contract.edgeCases.map((e) => `- [${e.checked ? 'x' : ' '}] ${e.text}`).join('\n')
+      : '- (none specified)'
+
+  if (role === 'review') {
+    const diffText = sanitizeMultilineOutput(options.gitDiff || '(no git diff)', 14_000)
+    const testResultSummary =
+      options.testExitCode === undefined || options.testExitCode === null
+        ? 'Tests were not executed.'
+        : `Exit code: ${options.testExitCode}\n\n${sanitizeMultilineOutput(options.testOutput || '(no output)', 8000)}`
+
+    const scopeDriftBlock =
+      options.scopeDriftFiles && options.scopeDriftFiles.length > 0
+        ? [
+            '',
+            `## Scope Drift Warning`,
+            `These changed files appear outside the declared \`## Scope\`:`,
+            ...options.scopeDriftFiles.map((f) => `- \`${f}\``),
+            `- Verify whether these edits are strictly required or violate Scope.`
+          ]
+        : []
+
+    return [
+      `# Agent Relay — Read-Only Review Turn`,
+      `Contract: \`${options.contractRelativePath}\` (${contract.id})`,
+      '',
+      `## Strict Rules`,
+      `- You are the **Read-Only Reviewer** in a clean session.`,
+      `- **NEVER edit, create, or delete files.** Do not modify git state.`,
+      `- Judge ONLY against the Contract, Git Diff, and real Test Result below.`,
+      `- If anything fails or misses an edge case, set \`verdict: "FAIL"\` and return a concrete **structured counterexample** (\`input\`, \`expected\`, \`actual\`, \`fileHint\`).`,
+      '',
+      `## Contract`,
+      `- Title: ${contract.title}`,
+      `- Goal: ${contract.goal}`,
+      `- Scope:\n${scopeList}`,
+      `- Edge Cases:\n${edgeCaseList}`,
+      ...scopeDriftBlock,
+      '',
+      `## Git Diff`,
+      '```diff',
+      diffText,
+      '```',
+      '',
+      `## Real Test Result (\`${contract.testCommand || 'n/a'}\`)`,
+      '```text',
+      testResultSummary,
+      '```',
+      '',
+      `## Required Output Format`,
+      `Return ONLY valid JSON matching this schema (wrap in \`${REVIEW_VERDICT_MARKER_START}\` ... \`${REVIEW_VERDICT_MARKER_END}\` if in an interactive terminal):`,
+      REVIEW_VERDICT_MARKER_START,
+      JSON.stringify(
+        {
+          verdict: 'PASS | FAIL',
+          summary: 'Concise 1-2 sentence explanation',
+          evidence: 'Specific files, lines, or test output observed',
+          counterexample: {
+            input: 'Concrete failing input or scenario (or empty string if PASS)',
+            expected: 'Expected behavior',
+            actual: 'Observed behavior',
+            fileHint: 'relative/path/to/file.ts:line'
+          }
+        },
+        null,
+        2
+      ),
+      REVIEW_VERDICT_MARKER_END,
+      ''
+    ].join('\n')
+  }
+
+  const cx = contract.review.counterexample
+  const fixBlock =
+    role === 'fix' && cx
+      ? [
+          '',
+          `## Counterexample To Fix (Round ${contract.fixRound}/${contract.maxFixRounds})`,
+          `- Input: ${cx.input || '-'}`,
+          `- Expected: ${cx.expected || '-'}`,
+          `- Actual: ${cx.actual || '-'}`,
+          `- File Hint: ${cx.fileHint || '-'}`,
+          `- First add or update a test reproducing this exact counterexample, then fix the code and run \`${contract.testCommand}\`.`
+        ]
+      : []
+
+  return [
+    `# Agent Relay — ${role === 'fix' ? `Fix Round (${contract.fixRound}/${contract.maxFixRounds})` : 'Implement'} Turn`,
+    `Contract: \`${options.contractRelativePath}\` (${contract.id})`,
+    '',
+    `## Rules`,
+    `- Work cleanly within the Scope below. Do not broaden scope unnecessarily.`,
+    `- Ensure tests cover all Edge Cases listed below.`,
+    `- Run verification command \`${contract.testCommand || 'npm test'}\` before finishing and report exact pass/fail results.`,
+    '',
+    `## Goal`,
+    contract.goal,
+    '',
+    `## Scope`,
+    scopeList,
+    '',
+    `## Edge Cases`,
+    edgeCaseList,
+    ...fixBlock,
+    ''
+  ].join('\n')
+}
+
+export interface HeadlessInvocation {
+  executable: ResolvedExecutable
+  args: string[]
+  stdinText?: string
+  displayCommand: string
+}
+
+/**
+ * Builds a safe `execFile` invocation for Headless JSON execution of any supported harness.
+ */
+export function buildHeadlessInvocation(options: {
+  harness: HarnessId
+  model: string
+  effort: EffortLevel
+  role: RelayTurnRole
+  turnFileRelPath: string
+  customCommandTemplate?: string
+  env?: NodeJS.ProcessEnv
+}): HeadlessInvocation | { error: string } {
+  const env = options.env ?? buildCliEnv()
+  const harness = validateHarnessId(options.harness)
+  const model = validateModelId(options.model)
+  const effort = validateEffortLevel(options.effort, 'default')
+  const isReview = options.role === 'review'
+  const shortPrompt = `Read ${options.turnFileRelPath} and follow all instructions strictly.`
+
+  if (harness === 'custom') {
+    const rawTpl = (options.customCommandTemplate ?? '').trim()
+    if (!rawTpl) {
+      return {
+        error: 'Custom CLI selected, but "Custom CLI Command Template" setting is empty.'
+      }
+    }
+    if (hasUnsafeTemplateShellMeta(rawTpl)) {
+      return {
+        error: 'Custom CLI Command Template contains disallowed shell operators or redirections.'
+      }
+    }
+    const tokenized = tokenizeCommandLine(rawTpl)
+    if (!tokenized.ok) {
+      return { error: `Invalid Custom CLI Command Template: ${tokenized.error}` }
+    }
+    const resolvedTokens = tokenized.tokens
+      .map((tok) =>
+        tok
+          .replace(/\{promptFile\}/g, options.turnFileRelPath)
+          .replace(/\{model\}/g, model || 'default')
+          .replace(/\{effort\}/g, effort)
+          .replace(/\{mode\}/g, isReview ? 'plan' : 'edit')
+      )
+      .filter(Boolean)
+    const bin = resolvedTokens[0]
+    if (!bin) return { error: 'Invalid Custom CLI Command Template.' }
+    const exe = resolveExecutableOnPath(bin, env) ?? {
+      command: bin,
+      prefixArgs: [],
+      rawPath: bin
+    }
+    return {
+      executable: exe,
+      args: [...exe.prefixArgs, ...resolvedTokens.slice(1)],
+      displayCommand: [bin, ...resolvedTokens.slice(1)].join(' ')
+    }
+  }
+
+  const meta = HARNESS_META[harness]
+  let exe: ResolvedExecutable | null = null
+  for (const bin of meta.binaries) {
+    exe = resolveExecutableOnPath(bin, env)
+    if (exe) break
+  }
+  if (!exe) {
+    return { error: `${meta.label} CLI was not found on PATH.` }
+  }
+
+  const args = [...exe.prefixArgs]
+  if (harness === 'antigravity') {
+    args.push('-p', shortPrompt, '--mode', isReview ? 'plan' : 'accept-edits')
+    if (isReview) {
+      args.push('--sandbox', '--output-format', 'json', '--json-schema', REVIEW_VERDICT_JSON_SCHEMA)
+    } else {
+      args.push('--output-format', 'json')
+    }
+    if (model) args.push('--model', model)
+    // Antigravity model IDs often encode effort directly (`*-low`, `*-high`); passing a
+    // mismatched `--effort` causes `agy` to reject the model selection.
+    if (effort !== 'default' && !extractModelEffortSuffix(model)) {
+      args.push('--effort', effort)
+    }
+  } else if (harness === 'gemini') {
+    args.push(
+      '-p',
+      shortPrompt,
+      '--approval-mode',
+      isReview ? 'plan' : 'auto_edit',
+      '-o',
+      'json'
+    )
+    // Gemini CLI's `-s` requires Docker/Podman unless GEMINI_SANDBOX is explicitly configured.
+    if (isReview && env.GEMINI_SANDBOX) args.push('-s')
+    if (model) args.push('-m', model)
+  } else if (harness === 'claude') {
+    args.push('-p', shortPrompt, '--output-format', 'json')
+    if (isReview) {
+      args.push('--permission-mode', 'plan', '--json-schema', REVIEW_VERDICT_JSON_SCHEMA)
+    }
+    if (model) args.push('--model', model)
+    if (effort !== 'default') args.push('--effort', effort)
+  } else if (harness === 'codex') {
+    args.push('exec', shortPrompt, '--json')
+    if (isReview) args.push('--sandbox', 'read-only')
+    if (model) args.push('--model', model)
+  } else if (harness === 'cursor') {
+    args.push('-p', shortPrompt, '--output-format', 'json')
+    if (model) args.push('--model', model)
+  } else if (harness === 'opencode') {
+    args.push('run', shortPrompt, '--format', 'json')
+    if (model) args.push('--model', model)
+  }
+
+  return {
+    executable: exe,
+    args,
+    displayCommand: `${path.basename(exe.rawPath)} ${args.slice(exe.prefixArgs.length).join(' ')}`
+  }
+}
+
+export interface InteractiveLaunchPlan {
+  orcaAgentId: string
+  shortPrompt: string
+  cliArgs: string[]
+  hookCommandFlags: string[]
+}
+
+/**
+ * Builds the launch plan for an Orca Interactive Tab (`orca agent launch`), deciding which
+ * flags Orca accepts directly (`--model`, `--effort`) vs which flags our `agent.launch.before`
+ * hook should inject safely (`--mode plan --sandbox`, `gemini -m`, etc.).
+ */
+export function buildInteractiveLaunchPlan(options: {
+  harness: HarnessId
+  model: string
+  effort: EffortLevel
+  role: RelayTurnRole
+  turnFileRelPath: string
+  worktreeSelector: string
+}): InteractiveLaunchPlan {
+  const harness = validateHarnessId(options.harness)
+  const meta = HARNESS_META[harness]
+  const model = validateModelId(options.model)
+  const effort = validateEffortLevel(options.effort, 'default')
+  const isReview = options.role === 'review'
+
+  const shortPrompt = `Read ${options.turnFileRelPath} and follow all instructions strictly.`
+  const orcaAgentId = harness === 'custom' ? 'antigravity' : harness
+
+  const cliArgs = [
+    'agent',
+    'launch',
+    '--agent',
+    orcaAgentId,
+    '--worktree',
+    options.worktreeSelector,
+    '--prompt',
+    shortPrompt,
+    '--focus'
+  ]
+
+  if (model && meta.supportsLaunchModelFlag) {
+    cliArgs.push('--model', model)
+    const omitsSuffixedEffort =
+      harness === 'antigravity' && Boolean(extractModelEffortSuffix(model))
+    if (effort !== 'default' && meta.supportsEffortFlag && !omitsSuffixedEffort) {
+      cliArgs.push('--effort', effort)
+    }
+  }
+
+  const hookCommandFlags: string[] = []
+  if (harness === 'gemini') {
+    if (model) {
+      hookCommandFlags.push('-m', model)
+    }
+    if (isReview) {
+      hookCommandFlags.push('--approval-mode', 'plan')
+    }
+  } else if (harness === 'antigravity' && isReview) {
+    hookCommandFlags.push('--mode', 'plan', '--sandbox')
+  } else if (harness === 'claude' && isReview) {
+    hookCommandFlags.push('--permission-mode', 'plan')
+  } else if (harness === 'codex' && isReview) {
+    hookCommandFlags.push('--sandbox', 'read-only')
+  }
+
+  return {
+    orcaAgentId,
+    shortPrompt,
+    cliArgs,
+    hookCommandFlags
+  }
+}
+
+function tryParseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    // ignore
+  }
+  return null
+}
+
+function extractVerdictCandidateString(rawText: string): string {
+  const startIdx = rawText.indexOf(REVIEW_VERDICT_MARKER_START)
+  if (startIdx >= 0) {
+    const afterStart = rawText.slice(startIdx + REVIEW_VERDICT_MARKER_START.length)
+    const endIdx = afterStart.indexOf(REVIEW_VERDICT_MARKER_END)
+    if (endIdx >= 0) {
+      return afterStart.slice(0, endIdx).trim()
+    }
+  }
+  const fenceMatch = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  if (fenceMatch && fenceMatch[1]) {
+    return fenceMatch[1].trim()
+  }
+  const firstBrace = rawText.indexOf('{')
+  const lastBrace = rawText.lastIndexOf('}')
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return rawText.slice(firstBrace, lastBrace + 1)
+  }
+  return rawText.trim()
+}
+
+function coerceVerdictObject(obj: Record<string, unknown>): ReviewVerdict | null {
+  // Handle CLI wrappers like { structured_output: {...} }, { response: "..." }, { result: "..." }
+  if (typeof obj.verdict !== 'string') {
+    for (const wrapperKey of ['structured_output', 'result', 'response', 'output', 'content']) {
+      const inner = obj[wrapperKey]
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        const coerced = coerceVerdictObject(inner as Record<string, unknown>)
+        if (coerced) return coerced
+      }
+      if (typeof inner === 'string' && inner.trim()) {
+        const parsedInner = parseReviewVerdictOutput(inner)
+        if (parsedInner) return parsedInner
+      }
+    }
+    return null
+  }
+
+  const rawVerdict = obj.verdict.trim().toUpperCase()
+  if (rawVerdict !== 'PASS' && rawVerdict !== 'FAIL') {
+    return null
+  }
+
+  const summary = sanitizeUntrustedText(String(obj.summary ?? ''), 800)
+  const evidence = sanitizeUntrustedText(String(obj.evidence ?? ''), 1200)
+
+  let counterexample: ReviewVerdict['counterexample'] = null
+  const rawCx =
+    obj.counterexample && typeof obj.counterexample === 'object' && !Array.isArray(obj.counterexample)
+      ? (obj.counterexample as Record<string, unknown>)
+      : null
+
+  if (rawCx) {
+    const input = sanitizeUntrustedText(String(rawCx.input ?? ''), 600)
+    const expected = sanitizeUntrustedText(String(rawCx.expected ?? ''), 600)
+    const actual = sanitizeUntrustedText(String(rawCx.actual ?? ''), 600)
+    const fileHint = sanitizeUntrustedText(String(rawCx.fileHint ?? ''), 200)
+    if (input || expected || actual || fileHint) {
+      counterexample = {
+        input,
+        expected,
+        actual,
+        fileHint,
+        convertedToTest: false
+      }
+    }
+  }
+
+  if (rawVerdict === 'FAIL' && !counterexample) {
+    counterexample = {
+      input: 'See review summary',
+      expected: 'All contract checks and edge cases pass',
+      actual: summary || 'Reviewer rejected changes',
+      fileHint: '',
+      convertedToTest: false
+    }
+  }
+
+  return {
+    verdict: rawVerdict,
+    summary: summary || (rawVerdict === 'PASS' ? 'All checks passed.' : 'Review failed.'),
+    evidence,
+    counterexample: rawVerdict === 'FAIL' ? counterexample : null
+  }
+}
+
+/**
+ * Parses headless JSON output or delimited interactive terminal output into a `ReviewVerdict`.
+ */
+export function parseReviewVerdictOutput(rawStdout: string): ReviewVerdict | null {
+  const cleaned = sanitizeMultilineOutput(rawStdout, 120_000)
+  if (!cleaned.trim()) return null
+
+  const direct = tryParseJsonObject(cleaned.trim())
+  if (direct) {
+    const coerced = coerceVerdictObject(direct)
+    if (coerced) return coerced
+  }
+
+  const extracted = extractVerdictCandidateString(cleaned)
+  const extractedObj = tryParseJsonObject(extracted)
+  if (extractedObj) {
+    const coerced = coerceVerdictObject(extractedObj)
+    if (coerced) return coerced
+  }
+
+  return null
+}

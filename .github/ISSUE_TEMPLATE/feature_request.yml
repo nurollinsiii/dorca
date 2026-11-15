@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest an improvement, new agent harness, test runner, or relay workflow enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Gap
+      description: What part of the Plan -> Implement -> Review -> Fix -> Gate loop in Orca could be smoother?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you would like it to work in the Sidebar Panel, Custom .relay.md Editor, or worker hooks.

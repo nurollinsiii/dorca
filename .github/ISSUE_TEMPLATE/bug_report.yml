@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report unexpected behavior, harness launch errors, review parsing failures, or editor/panel issues in Agent Relay.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **Agent Relay**! Please include relevant sanitized plugin logs (`orca plugin logs carlosmanueldiaz.agent-relay` or `local.agent-relay`) and never paste API keys, tokens, or sensitive credentials.
+
+  - type: dropdown
+    id: phase
+    attributes:
+      label: Affected Phase or Area
+      options:
+        - Plan (.relay.md Gate)
+        - Implement
+        - Read-Only Review / Counterexample / Scope Drift
+        - Fix Round
+        - Human Gate (Accept / Replan / Commit Handoff / Cancel)
+        - Custom .relay.md Editor
+        - Sidebar Panel / Settings
+    validations:
+      required: true
+
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Coding Agent Harness
+      options:
+        - Antigravity (agy)
+        - Gemini CLI (gemini)
+        - Claude Code (claude)
+        - Codex (codex)
+        - Cursor CLI (cursor)
+        - OpenCode (opencode)
+        - Custom CLI
+        - Tests / General UI
+    validations:
+      required: true
+
+  - type: input
+    id: orca_version
+    attributes:
+      label: Orca, Plugin & OS Version
+      placeholder: "e.g. Orca 1.4.259 / agent-relay 0.1.0 on Windows 11 / macOS 15"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior, what happened instead, execution mode (Interactive vs Headless), and test command if applicable.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Plugin Logs & Sanitized Frontmatter
+      description: Paste relevant output from `orca plugin logs carlosmanueldiaz.agent-relay` (or `local.agent-relay`) and optional YAML frontmatter from your `.relay.md` contract.
+      render: text

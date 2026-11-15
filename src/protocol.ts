@@ -1,0 +1,170 @@
+import type { HarnessInfo, ModelOption, RelayTurnRole } from './harnesses'
+import type { RelayContract, RelayPhase, ReviewVerdict } from './relay-format'
+import type { EffortLevel, ExecutionMode, HarnessId, MaxFixRounds } from './security'
+
+export type GateDecision = 'accept' | 'replan' | 'resumeSession'
+
+export interface ContractFileSummary {
+  id: string
+  title: string
+  relativePath: string
+  phase: RelayPhase
+  fixRound: number
+  maxFixRounds: number
+  updatedAt: string
+}
+
+export interface ActiveSessionInfo {
+  role: RelayTurnRole
+  harness: HarnessId
+  model: string
+  mode: 'interactive' | 'headless'
+  terminalId: string | null
+  sessionId: string | null
+  state: 'working' | 'waiting' | 'blocked' | 'done' | 'idle'
+  startedAt: number
+}
+
+export interface TestRunResult {
+  ranAt: string
+  command: string
+  exitCode: number | null
+  passed: boolean
+  outputExcerpt: string
+}
+
+export interface RelayPluginState {
+  workspaceId: string | null
+  workspaceName: string | null
+  workspacePath: string | null
+  branch: string | null
+  contracts: ContractFileSummary[]
+  activeRelativePath: string | null
+  activeContract: RelayContract | null
+  harnesses: HarnessInfo[]
+  modelsByHarness: Partial<Record<HarnessId, ModelOption[]>>
+  activeSession: ActiveSessionInfo | null
+  resumableSession?: ActiveSessionInfo | null
+  lastTestRun: TestRunResult | null
+  lastGitDiffSummary: string
+  scopeDrift?: string[]
+  suggestedCommitMessage?: string | null
+  busy: boolean
+  lastNotice: string | null
+  lastError: string | null
+}
+
+export interface RelayContractActionInput {
+  relayId?: string
+  relativePath?: string
+  contract?: RelayContract
+  rawMarkdown?: string
+}
+
+export interface RelayCreateContractInput {
+  fileName?: string
+  title?: string
+}
+
+export interface RelayDiscoverModelsInput {
+  harness: HarnessId
+}
+
+export interface RelayCaptureVerdictInput extends RelayContractActionInput {
+  rawText?: string
+  verdict?: ReviewVerdict
+}
+
+export interface RelayGateDecisionInput extends RelayContractActionInput {
+  decision: GateDecision
+}
+
+export interface RelayAgentConfigPatch {
+  harness?: HarnessId
+  model?: string
+  effort?: EffortLevel
+}
+
+export interface RelayUpdateContractConfigInput extends RelayContractActionInput {
+  implementer?: RelayAgentConfigPatch
+  reviewer?: RelayAgentConfigPatch
+  implementMode?: ExecutionMode
+  reviewMode?: ExecutionMode
+  autoReview?: boolean
+  maxFixRounds?: MaxFixRounds
+  testCommand?: string
+}
+
+export interface RelayCommandResult {
+  ok: boolean
+  message: string
+  state: RelayPluginState
+  updatedMarkdown?: string
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'relay.getState': {
+      input: { selectRelativePath?: string } | undefined
+      output: RelayPluginState
+    }
+    'relay.discoverModels': {
+      input: RelayDiscoverModelsInput
+      output: { harness: HarnessId; models: ModelOption[] }
+    }
+    'relay.createContract': {
+      input: RelayCreateContractInput | undefined
+      output: RelayCommandResult
+    }
+    'relay.openContract': {
+      input: { relativePath: string }
+      output: { ok: boolean }
+    }
+    'relay.runTests': {
+      input: RelayContractActionInput | undefined
+      output: RelayCommandResult
+    }
+    'relay.runImplement': {
+      input: RelayContractActionInput | undefined
+      output: RelayCommandResult
+    }
+    'relay.runReview': {
+      input: RelayContractActionInput | undefined
+      output: RelayCommandResult
+    }
+    'relay.captureVerdict': {
+      input: RelayCaptureVerdictInput | undefined
+      output: RelayCommandResult
+    }
+    'relay.convertCounterexampleAndFix': {
+      input: RelayContractActionInput | undefined
+      output: RelayCommandResult
+    }
+    'relay.gateDecision': {
+      input: RelayGateDecisionInput
+      output: RelayCommandResult
+    }
+    'relay.updateContractConfig': {
+      input: RelayUpdateContractConfigInput
+      output: RelayCommandResult
+    }
+    'relay.cancelAction': {
+      input: Record<string, never> | undefined
+      output: { ok: boolean; message: string }
+    }
+    'relay.focusSession': {
+      input: Record<string, never> | undefined
+      output: { ok: boolean; message: string }
+    }
+  }
+
+  interface PluginPanelEvents {
+    'relay.stateChanged': RelayPluginState
+    'relay.contractUpdated': {
+      relayId: string
+      relativePath: string
+      contract: RelayContract
+      rawMarkdown: string
+    }
+  }
+}
