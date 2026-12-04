@@ -479,7 +479,7 @@ test('large relay actions use the saved file, preserve small unsaved edits, and 
     assert.match((await worker.request('relay.runImplement', { ...args, ...draft })).message, /editor and saved relay differ/)
   } finally {
     await worker.deactivate()
-    rmSync(wsDir, { recursive: true, force: true })
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })
 
