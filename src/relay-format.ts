@@ -15,6 +15,8 @@ import {
 } from './security'
 import { parsePlanningConfig, planningConfigFields, type PlanningConfig, type PlanningProposal, type ProposedField } from './planning'
 
+import { counterexampleOf, openReviewFindings, reconcileReviewFindings, type ReviewFinding, type ResolvedFinding } from './review-findings'
+
 export type RelayPhase = 'plan' | 'implement' | 'review' | 'fix' | 'gate' | 'accepted'
 export type VerdictStatus = 'PENDING' | 'PASS' | 'FAIL'
 
@@ -42,6 +44,8 @@ export interface ReviewVerdict {
   summary: string
   evidence: string
   counterexample: ReviewCounterexample | null
+  findings?: ReviewFinding[]
+  resolvedFindings?: ResolvedFinding[]
 }
 
 export interface ExtraMarkdownSection {
@@ -60,6 +64,7 @@ export interface RelayContract {
   reviewMode: ExecutionMode
   autoReview?: boolean
   testCommand: string
+  focusedTestCommand?: string
   lastTestStatus: string
   implementer: HarnessRoleConfig
   reviewer: HarnessRoleConfig
@@ -116,6 +121,7 @@ export function applyPlanningProposal(
 
 export function recordReviewVerdict(contract: RelayContract, review: ReviewVerdict): RelayContract {
   const now = new Date().toISOString()
+  review = reconcileReviewFindings(contract.review, review)
   const atGate = review.verdict === 'PASS' || contract.fixRound >= contract.maxFixRounds
   return {
     ...contract,
@@ -149,6 +155,7 @@ export function createDefaultRelayContract(overrides: Partial<RelayContract> = {
     reviewMode: validateExecutionMode(overrides.reviewMode, 'headless', overrides.reviewer?.harness),
     ...(overrides.autoReview !== undefined ? { autoReview: overrides.autoReview } : {}),
     testCommand: overrides.testCommand ?? 'npm test',
+    ...(overrides.focusedTestCommand ? { focusedTestCommand: overrides.focusedTestCommand } : {}),
     lastTestStatus: overrides.lastTestStatus ?? 'not run',
     implementer: overrides.implementer ?? {
       harness: 'antigravity',
@@ -275,7 +282,7 @@ export function isNewRelayTemplate(raw: string): boolean {
   if (current) {
     return contract.title === 'New Relay Task' && !contract.goal && !contract.scope.length && !contract.edgeCases.length
   }
-  return contract.title === 'Untitled Relay Contract' && contract.testCommand === 'npm test' &&
+  return contract.title === 'Untitled Relay Contract' && contract.testCommand === 'npm test' && !contract.focusedTestCommand &&
     contract.implementer.harness === 'antigravity' && contract.implementer.model === 'claude-sonnet-5-5-high' &&
     contract.reviewer.harness === 'antigravity' && contract.reviewer.model === 'gemini-4-hydrogen-high' &&
     contract.goal === DEFAULT_GOAL_PLACEHOLDER &&
@@ -401,56 +408,54 @@ function parseReviewSection(body: string): ReviewVerdict {
     counterexample: null
   }
 
-  let inCounterexample = false
-  const counterexample = createEmptyCounterexample()
-  let hasCounterexampleData = false
-
+  let cx: ReviewCounterexample | undefined
+  let finding: ReviewFinding | undefined
+  let resolved: ResolvedFinding | undefined
   for (const rawLine of body.split('\n')) {
     const line = rawLine.trim()
-    if (!line) continue
-    if (/^###\s+Counterexample/i.test(line)) {
-      inCounterexample = true
+    if (line.startsWith('### ')) {
+      cx = undefined
+      finding = undefined
+      resolved = undefined
+      if (/^### Counterexample/i.test(line)) {
+        cx = createEmptyCounterexample()
+        result.counterexample = cx
+      } else if (/^### Blocking Findings$/i.test(line)) {
+        result.findings = []
+        result.resolvedFindings = []
+      } else if (result.findings) {
+        const openId = line.match(/^### Finding ([a-z0-9_-]{1,64})$/i)?.[1]
+        const closedId = line.match(/^### Resolved ([a-z0-9_-]{1,64})$/i)?.[1]
+        if (openId) {
+          finding = { id: openId, summary: '', evidence: '', ...createEmptyCounterexample() }
+          cx = finding
+          result.findings.push(finding)
+        } else if (closedId) {
+          resolved = { id: closedId, evidence: '' }
+          result.resolvedFindings!.push(resolved)
+        }
+      }
       continue
     }
-
     const kv = line.match(/^[-*]?\s*(?:\*\*)?([A-Za-z ]+?)(?:\*\*)?\s*:\s*(.*)$/)
     if (!kv) continue
     const key = kv[1]!.trim().toLowerCase()
-    const rawVal = cleanDashPlaceholder(kv[2] ?? '')
-
-    if (!inCounterexample) {
-      if (key === 'verdict') {
-        const upper = rawVal.toUpperCase()
-        if (upper === 'PASS' || upper === 'FAIL' || upper === 'PENDING') {
-          result.verdict = upper
-        }
-      } else if (key === 'summary') {
-        result.summary = rawVal
-      } else if (key === 'evidence') {
-        result.evidence = rawVal
-      }
-    } else {
-      if (key === 'input') {
-        counterexample.input = rawVal
-        if (rawVal) hasCounterexampleData = true
-      } else if (key === 'expected') {
-        counterexample.expected = rawVal
-        if (rawVal) hasCounterexampleData = true
-      } else if (key === 'actual') {
-        counterexample.actual = rawVal
-        if (rawVal) hasCounterexampleData = true
-      } else if (key === 'file hint' || key === 'filehint') {
-        counterexample.fileHint = rawVal
-        if (rawVal) hasCounterexampleData = true
-      } else if (key === 'converted to test' || key === 'convertedtotest') {
-        counterexample.convertedToTest = rawVal.toLowerCase() === 'true'
-      }
-    }
+    const val = cleanDashPlaceholder(kv[2] ?? '')
+    if (resolved) {
+      if (key === 'evidence') resolved.evidence = val
+    } else if (cx) {
+      if (key === 'input' || key === 'expected' || key === 'actual') cx[key] = val
+      else if (key === 'file hint' || key === 'filehint') cx.fileHint = val
+      else if (key === 'converted to test' || key === 'convertedtotest') cx.convertedToTest = val.toLowerCase() === 'true'
+      else if (finding && (key === 'summary' || key === 'evidence')) finding[key] = val
+    } else if (key === 'verdict') {
+      const upper = val.toUpperCase()
+      if (upper === 'PASS' || upper === 'FAIL' || upper === 'PENDING') result.verdict = upper
+    } else if (key === 'summary' || key === 'evidence') result[key] = val
   }
-
-  if (hasCounterexampleData || result.verdict === 'FAIL') {
-    result.counterexample = hasCounterexampleData ? counterexample : null
-  }
+  if (result.findings?.[0] && result.verdict === 'FAIL') result.counterexample = counterexampleOf(result.findings[0])
+  const first = result.counterexample
+  if (first && !first.input && !first.expected && !first.actual && !first.fileHint) result.counterexample = null
   return result
 }
 
@@ -550,6 +555,7 @@ export function parseRelayMarkdown(raw: string): RelayParseResult {
       ? { autoReview: true }
       : {}),
     testCommand: verification.testCommand || fmTestCmd || 'npm test',
+    ...(typeof fm.focusedTestCommand === 'string' && fm.focusedTestCommand.trim() ? { focusedTestCommand: fm.focusedTestCommand.trim() } : {}),
     lastTestStatus: verification.lastTestStatus || 'not run',
     implementer: {
       harness: implementerHarness,
@@ -595,6 +601,14 @@ function dashIfEmpty(value: string): string {
 /**
  * Serializes a `RelayContract` into clean, Git-friendly `.relay.md` Markdown.
  */
+function counterexampleLines(cx: ReviewCounterexample | null): string[] {
+  return [
+    `- Input: ${dashIfEmpty(cx?.input ?? '')}`, `- Expected: ${dashIfEmpty(cx?.expected ?? '')}`,
+    `- Actual: ${dashIfEmpty(cx?.actual ?? '')}`, `- File Hint: ${dashIfEmpty(cx?.fileHint ?? '')}`,
+    `- Converted to Test: ${cx?.convertedToTest ? 'true' : 'false'}`
+  ]
+}
+
 export function serializeRelayMarkdown(
   contract: RelayContract,
   lineEnding: '\n' | '\r\n' = '\n'
@@ -611,6 +625,7 @@ export function serializeRelayMarkdown(
     `reviewMode: ${contract.reviewMode}`,
     ...(contract.autoReview ? ['autoReview: true'] : []),
     `testCommand: ${quoteYamlIfNeeded(contract.testCommand)}`,
+    ...(contract.focusedTestCommand ? [`focusedTestCommand: ${quoteYamlIfNeeded(contract.focusedTestCommand)}`] : []),
     'implementer:',
     `  harness: ${contract.implementer.harness}`,
     `  model: ${quoteYamlIfNeeded(contract.implementer.model)}`,
@@ -648,12 +663,14 @@ export function serializeRelayMarkdown(
     `- Summary: ${dashIfEmpty(contract.review.summary)}`,
     `- Evidence: ${dashIfEmpty(contract.review.evidence)}`,
     '',
-    '### Counterexample',
-    `- Input: ${dashIfEmpty(contract.review.counterexample?.input ?? '')}`,
-    `- Expected: ${dashIfEmpty(contract.review.counterexample?.expected ?? '')}`,
-    `- Actual: ${dashIfEmpty(contract.review.counterexample?.actual ?? '')}`,
-    `- File Hint: ${dashIfEmpty(contract.review.counterexample?.fileHint ?? '')}`,
-    `- Converted to Test: ${contract.review.counterexample?.convertedToTest ? 'true' : 'false'}`,
+    ...(contract.review.findings ? [
+      '### Blocking Findings',
+      ...contract.review.findings.flatMap(finding => [
+        '', `### Finding ${finding.id}`,
+        `- Summary: ${finding.summary}`, `- Evidence: ${finding.evidence}`, ...counterexampleLines(finding)
+      ]),
+      ...(contract.review.resolvedFindings ?? []).flatMap(item => ['', `### Resolved ${item.id}`, `- Evidence: ${item.evidence}`])
+    ] : ['### Counterexample', ...counterexampleLines(contract.review.counterexample)]),
     '',
     '## Handoff Log',
     ...(contract.handoffLog.length > 0
@@ -731,8 +748,8 @@ export function validateContractForImplement(contract: RelayContract): {
  * the contract into the Fix round (enforcing `maxFixRounds`).
  */
 export function convertCounterexampleToEdgeCase(contract: RelayContract): RelayContract {
-  const cx = contract.review.counterexample
-  if (!cx) {
+  const open = openReviewFindings(contract.review)
+  if (!open.length || contract.review.verdict !== 'FAIL') {
     throw new Error('No structured counterexample is available to convert.')
   }
   if (contract.fixRound >= contract.maxFixRounds) {
@@ -742,13 +759,17 @@ export function convertCounterexampleToEdgeCase(contract: RelayContract): RelayC
   }
 
   const nextRound = contract.fixRound + 1
-  const hintSuffix = cx.fileHint ? ` (${cx.fileHint})` : ''
-  const regressionText = `Regression [Fix ${nextRound}/${contract.maxFixRounds}]${hintSuffix}: input=${cx.input || 'n/a'} | expected=${cx.expected || 'n/a'} | actual=${cx.actual || 'n/a'}`
-
-  const alreadyExists = contract.edgeCases.some((e) => e.text === regressionText)
-  const edgeCases = alreadyExists
-    ? contract.edgeCases
-    : [...contract.edgeCases, { text: regressionText, checked: false }]
+  const edgeCases = [...contract.edgeCases]
+  const findings = open.map(finding => {
+    const hint = finding.fileHint ? ` (${finding.fileHint})` : ''
+    const example = `input=${finding.input || 'n/a'} | expected=${finding.expected || 'n/a'} | actual=${finding.actual || 'n/a'}`
+    const label = contract.review.findings ? ` ${finding.id}` : ''
+    const target = `${label}${hint}: ${example}`
+    if (!edgeCases.some(item => item.text.startsWith('Regression [Fix ') && item.text.endsWith(']' + target))) {
+      edgeCases.push({ text: `Regression [Fix ${nextRound}/${contract.maxFixRounds}]${target}`, checked: false })
+    }
+    return { ...finding, convertedToTest: true }
+  })
 
   return {
     ...contract,
@@ -758,14 +779,12 @@ export function convertCounterexampleToEdgeCase(contract: RelayContract): RelayC
     edgeCases,
     review: {
       ...contract.review,
-      counterexample: {
-        ...cx,
-        convertedToTest: true
-      }
+      counterexample: counterexampleOf(findings[0]!),
+      ...(contract.review.findings ? { findings } : {})
     },
     handoffLog: [
       ...contract.handoffLog,
-      `${new Date().toISOString()} [fix ${nextRound}/${contract.maxFixRounds}] Converted counterexample into edge-case test target.`
+      `${new Date().toISOString()} [fix ${nextRound}/${contract.maxFixRounds}] Added regression test targets for ${findings.length} blocking finding(s).`
     ]
   }
 }
@@ -826,6 +845,8 @@ export function mergeRelayDocuments(baseRaw: string, outsideRaw: string, mineRaw
       ? { autoReview: true }
       : {}),
     testCommand: pickScalar(b.testCommand, o.testCommand, m.testCommand),
+    ...(pickScalar(b.focusedTestCommand, o.focusedTestCommand, m.focusedTestCommand)
+      ? { focusedTestCommand: pickScalar(b.focusedTestCommand, o.focusedTestCommand, m.focusedTestCommand) } : {}),
     lastTestStatus: o.lastTestStatus !== b.lastTestStatus ? o.lastTestStatus : m.lastTestStatus,
     implementer: pickJson(b.implementer, o.implementer, m.implementer),
     reviewer: pickJson(b.reviewer, o.reviewer, m.reviewer),

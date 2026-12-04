@@ -1,3 +1,4 @@
+import { suggestFocusedTestCommand, summarizeTestOutput } from './test-evidence'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -663,4 +664,28 @@ test('detects scope drift, builds commit handoff message, and includes scope dri
   })
   assert.match(turnMd, /## Scope Drift Warning/)
   assert.match(turnMd, /src\/unrelated\.mjs/)
+})
+
+test('verification retains failure IDs, traceback assertions and the final pytest result after verbose output', () => {
+  const id = 'tests/test_usage.py::test_partial[UTC midnight]'
+  const result = summarizeTestOutput([
+    'TEST START', '.'.repeat(32000), '________ test_partial ________', 'E    AssertionError: expected partial',
+    '.'.repeat(32000), 'FAILED ' + id + ' - AssertionError', '=== 1 failed, 100 passed in 2.01s ==='
+  ].join('\n'), '')
+  assert.deepEqual(result.failedTestIds, [id])
+  assert.equal(result.failureListComplete, true)
+  assert.ok(result.outputExcerpt.length <= 12000)
+  assert.match(result.outputExcerpt, /TEST START/)
+  assert.match(result.outputExcerpt, /test_partial: E +AssertionError: expected partial/)
+  assert.match(result.outputExcerpt, /1 failed, 100 passed/)
+  assert.equal(summarizeTestOutput('FAILED tests/a.py::test_a\n2 failed in 3.1s', '').failureListComplete, false)
+})
+
+test('suggests a parsed pytest selector for scoped files and leaves existing commands alone', () => {
+  const contract = createDefaultRelayContract({ testCommand: 'pytest -q', scope: ['app.py', 'security_tests/test_app_usage*.py'] })
+  assert.equal(suggestFocusedTestCommand(contract), 'pytest -q security_tests -k test_app_usage')
+  assert.equal(suggestFocusedTestCommand({ ...contract, scope: ['tests/test_usage.py'] }), 'pytest -q tests/test_usage.py')
+  assert.equal(suggestFocusedTestCommand({ ...contract, focusedTestCommand: 'pytest tests/custom.py' }), null)
+  assert.equal(suggestFocusedTestCommand({ ...contract, scope: ['../outside/test_usage.py', '-p/test_x.py', 'tests -p injected/test_x.py'] }), null)
+  assert.equal(suggestFocusedTestCommand({ ...contract, testCommand: 'pytest -k current' }), null)
 })

@@ -8,14 +8,14 @@ Dorca builds on Carlos Manuel Díaz’s [Agent Relay](https://github.com/CarlosM
 
 ## Install
 
-Dorca v0.4.5 launches interactive Codex reviewers with read-only access even when Orca is set to approve requests automatically. Dorca captures their verdicts from wrapped terminal output. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.4.5) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
+Dorca v0.5.0 adds one-turn planning for small features, carries open review findings through fix rounds, and supports focused verification with a full-suite acceptance check. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.5.0) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
 
-In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.4.5`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
+In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.5.0`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
 
 You can also install from the CLI.
 
 ```sh
-orca plugin install nurollinsiii/dorca@v0.4.5
+orca plugin install nurollinsiii/dorca@v0.5.0
 ```
 
 ## Quick start
@@ -38,7 +38,7 @@ The Orca plugin page features these planning and review screenshots from a sampl
 
 ### Set up sequential planning
 
-The yellow **Your turn** state shows the next action. Describe the goal and choose your planning agents. Dorca can suggest the scope and edge cases after you click **Run Planning**.
+The yellow **Your turn** state shows the next action. New contracts default to **Small feature · 1 turn**, unless you saved another preset. Describe the goal and click **Run Planning** for a proposed scope and acceptance checks. Choose **Team planning** or **Deep planning** when you want additional planning turns.
 
 ![Dorca contract editor with a sample goal, scope, edge case, and three planning slots](./assets/dorca-sequential-planning.png)
 

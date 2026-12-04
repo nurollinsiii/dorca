@@ -22,7 +22,9 @@ import {
   type Tone
 } from 'orca'
 import { OpenRouterAccount, OpenRouterModelInput } from './openrouter-panel'
+import { openReviewFindings } from './review-findings'
 import { canReplanWithFindings } from './planning'
+import { hasPassingFullSuite, suggestFocusedTestCommand } from './test-evidence'
 import type { RelayCommandResult, RelayPluginState } from './protocol'
 import { validateContractForImplement, type RelayPhase } from './relay-format'
 import type { EffortLevel, ExecutionMode, HarnessId, MaxFixRounds } from './security'
@@ -82,6 +84,7 @@ const stateAtom = atom<RelayPluginState>('panelState', INITIAL_STATE, { persist:
 const newTitleAtom = atom<string>('newTitle', '')
 const actionBusyAtom = atom<boolean>('actionBusy', false)
 const testCmdDraftAtom = atom<string>('testCmdDraft', '')
+const focusedCmdDraftAtom = atom<string>('focusedCmdDraft', '')
 const testCmdSyncedAtom = atom<boolean>('testCmdSynced', false)
 const verificationApprovalOpen = atom<boolean>('verificationApprovalOpen', false)
 const testOutputOpen = atom<boolean>('testOutputOpen', false)
@@ -89,6 +92,7 @@ const testOutputOpen = atom<boolean>('testOutputOpen', false)
 function applyPanelState(next: RelayPluginState): void {
   set(stateAtom, next)
   set(testCmdDraftAtom, next.activeContract?.testCommand ?? '')
+  set(focusedCmdDraftAtom, next.activeContract?.focusedTestCommand ?? '')
   set(testCmdSyncedAtom, true)
 }
 
@@ -197,6 +201,7 @@ export default function AgentRelayPanel() {
   const newTitle = read(newTitleAtom)
   const isBusy = read(actionBusyAtom) || state.busy
   const contract = state.activeContract
+  const suggestedFocus = contract ? suggestFocusedTestCommand(contract) : null
   const replanWithFindings = contract ? canReplanWithFindings(contract) : false
   const planning = state.planningProgress
   const preImplementPlanning = contract?.phase === 'plan' && Boolean(contract.planning || planning)
@@ -452,7 +457,7 @@ export default function AgentRelayPanel() {
                   size="sm"
                   tone="success"
                   icon="check"
-                  disabled={isBusy || preImplementPlanning}
+                  disabled={isBusy || preImplementPlanning || !hasPassingFullSuite(contract, state.lastTestRun, state.activeRelativePath)}
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.gateDecision', {
@@ -720,7 +725,7 @@ export default function AgentRelayPanel() {
             </Stack>
           </Card>
 
-          <Card title="Verification & Review" description={contract.testCommand}>
+          <Card title="Verification & Review" description={`Full suite · ${contract.testCommand}`}>
             <Stack gap="xs">
               {state.workspaceId && state.workspacePath && state.activeRelativePath ? (
                 <Collapsible title="Workspace verification approval" open={read(verificationApprovalOpen)}
@@ -731,6 +736,7 @@ export default function AgentRelayPanel() {
                         ? `Approved command: ${state.verificationApproval.command} · ${state.verificationApproval.mode === 'local' ? 'Local' : 'Docker'}`
                         : 'Approve the saved contract command for this workspace.'}
                     </Text>
+                    {contract.focusedTestCommand ? <Text size="sm">{`Focus on fixes: ${contract.focusedTestCommand}`}</Text> : null}
                     <Text size="xs">{state.workspacePath}</Text>
                     <Text size="sm">Local tests run repository code with the permissions of your Orca user.</Text>
                     <Row gap="xs" wrap>
@@ -746,6 +752,7 @@ export default function AgentRelayPanel() {
                             relativePath: state.activeRelativePath!,
                             relayId: contract.id,
                             command: contract.testCommand,
+                            ...(contract.focusedTestCommand ? { focusedCommand: contract.focusedTestCommand } : {}),
                             mode
                           }))}
                         >
@@ -794,6 +801,24 @@ export default function AgentRelayPanel() {
                   Save Cmd
                 </Button>
               </Row>
+              <Row gap="xs" align="center">
+                <Input label="Focused tests for fixes (optional)"
+                  value={read(testCmdSyncedAtom) ? read(focusedCmdDraftAtom) : contract.focusedTestCommand ?? ''}
+                  placeholder="e.g. pytest tests/test_usage.py" disabled={isBusy}
+                  onChange={value => set(focusedCmdDraftAtom, value)}
+                  onSubmit={value => void runAction(() => plugin.request('relay.updateContractConfig', {
+                    relayId: contract.id, relativePath: state.activeRelativePath ?? undefined, focusedTestCommand: value
+                  }))} />
+                {suggestedFocus ? <Button size="xs" variant="outline" disabled={isBusy}
+                  onPress={() => void runAction(() => plugin.request('relay.updateContractConfig', {
+                    relayId: contract.id, relativePath: state.activeRelativePath ?? undefined, focusedTestCommand: suggestedFocus
+                  }))}>{`Use ${suggestedFocus}`}</Button> : null}
+                <Button size="xs" variant="outline" disabled={isBusy}
+                  onPress={() => void runAction(() => plugin.request('relay.updateContractConfig', {
+                    relayId: contract.id, relativePath: state.activeRelativePath ?? undefined,
+                    focusedTestCommand: read(focusedCmdDraftAtom)
+                  }))}>Save focused tests</Button>
+              </Row>
               <Row justify="between" align="center">
                 <Row gap="xs">
                   <Badge
@@ -809,7 +834,7 @@ export default function AgentRelayPanel() {
                   </Badge>
                   {state.lastTestRun ? (
                     <Badge tone={state.lastTestRun.passed ? 'success' : 'danger'}>
-                      {state.lastTestRun.passed ? 'Tests PASS' : 'Tests FAIL'}
+                      {`${state.lastTestRun.kind === 'focused' ? 'Focused' : 'Full'} tests ${state.lastTestRun.passed ? 'PASS' : 'FAIL'}`}
                     </Badge>
                   ) : null}
                 </Row>
@@ -829,7 +854,7 @@ export default function AgentRelayPanel() {
                       )
                     }
                   >
-                    Run Tests
+                    Run full suite
                   </Button>
                   {state.activeSession?.role === 'review' &&
                   state.activeSession.mode === 'interactive' ? (
@@ -859,19 +884,21 @@ export default function AgentRelayPanel() {
               ) : null}
               {contract.review.summary ? <Text size="sm">{contract.review.summary}</Text> : null}
 
-              {contract.review.counterexample ? (
-                <Callout tone="warning" title="Counterexample">
+              {openReviewFindings(contract.review).map(finding => (
+                <Callout tone="warning" title={contract.review.findings ? finding.id + ' · ' + finding.summary : 'Counterexample'}>
                   <Stack gap="xs">
-                    <Text size="xs">
-                      <Code>{contract.review.counterexample.fileHint || 'n/a'}</Code>
-                    </Text>
-                    <Text size="xs">{`Input: ${contract.review.counterexample.input}`}</Text>
-                    <Text size="xs">{`Expected: ${contract.review.counterexample.expected}`}</Text>
-                    <Text size="xs">{`Actual: ${contract.review.counterexample.actual}`}</Text>
+                    <Text size="xs"><Code>{finding.fileHint || 'n/a'}</Code></Text>
+                    <Text size="xs">{`Evidence: ${finding.evidence}`}</Text>
+                    <Text size="xs">{`Input: ${finding.input}`}</Text>
+                    <Text size="xs">{`Expected: ${finding.expected}`}</Text>
+                    <Text size="xs">{`Actual: ${finding.actual}`}</Text>
                   </Stack>
                 </Callout>
-              ) : null}
+              ))}
 
+              {(contract.review.resolvedFindings ?? []).map(item => (
+                <Text size="sm">{`Verified fix · ${item.id}: ${item.evidence}`}</Text>
+              ))}
               {state.scopeDrift && state.scopeDrift.length > 0 ? (
                 <Callout tone="warning" title="Scope Drift">
                   <Text size="xs">{`Changed outside Scope: ${state.scopeDrift.join(', ')}`}</Text>

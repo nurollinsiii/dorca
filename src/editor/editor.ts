@@ -1,4 +1,6 @@
+import { hasPassingFullSuite, suggestFocusedTestCommand } from '../test-evidence'
 import type { EditorSession } from 'orca/frame'
+import { openReviewFindings } from '../review-findings'
 import type { HarnessInfo, ModelOption } from '../harnesses'
 import type { ContractOperation, RelayCommandResult, RelayPluginState } from '../protocol'
 import {
@@ -6,6 +8,7 @@ import {
   PLANNING_HARNESSES,
   PLANNING_DEFAULTS_KEY,
   PLANNING_SLOTS,
+  applyPlanningPreset,
   getPlanningSteps,
   canReplanWithFindings,
   readReplanFindings,
@@ -540,7 +543,7 @@ function buildPlanningCard(
     const enable = el('button', { class: 'relay-btn', disabled }, 'Set up Sequential Planning')
     enable.onclick = () => commitContractEdit((current) => ({ ...current, planning: DEFAULT_PLANNING }))
     card.append(
-      el('div', {}, 'Have Claude Code, Antigravity, and Codex draft, challenge, and refine your plan before you approve it.'),
+      el('div', {}, 'Start with one read-only planning turn, or choose additional planning agents.'),
       el('div', { class: 'relay-actions' }, enable))
     return card
   }
@@ -574,22 +577,30 @@ function buildPlanningCard(
     if (progress?.error) card.append(el('div', { class: 'relay-banner error' }, progress.error))
   }
   if (status !== 'approved') {
+    if (!progress) {
+      const config = contract.planning
+      const custom = Boolean(config.critic.disabled) !== Boolean(config.synthesizer.disabled)
+      const preset = el('select', { class: 'relay-select', 'aria-label': 'Planning preset', disabled },
+        el('option', { value: 'small' }, 'Small feature · 1 turn'),
+        el('option', { value: 'team' }, 'Team planning · 3–4 turns'),
+        el('option', { value: 'deep' }, 'Deep planning · 8 turns'))
+      if (custom) preset.append(el('option', { value: 'custom' }, `Custom · ${turns} turns`))
+      preset.value = custom ? 'custom' : turns === 1 ? 'small' : config.depth === 'deep' ? 'deep' : 'team'
+      preset.onchange = () => {
+        const choice = preset.value
+        if (choice === 'small' || choice === 'team' || choice === 'deep') {
+          commitContractEdit(current => ({ ...current, planning: applyPlanningPreset(current.planning!, choice) }))
+        }
+      }
+      card.append(el('label', { class: 'relay-field' }, el('span', { class: 'relay-label' }, 'Planning preset'), preset))
+    }
     const settings = el('details', { open: !progress },
       el('summary', {}, 'Planning agents'),
       el('div', { class: 'relay-planning-agents' },
         ...PLANNING_SLOTS.map((slot) => buildPlanningAgentForm(slot, contract.planning![slot], disabled))))
     const saveDefaults = el('button', { class: 'relay-btn small', disabled }, 'Save Planning Defaults')
     saveDefaults.onclick = () => void savePlanningDefaults()
-    const depth = el('input', { type: 'checkbox', checked: contract.planning.depth === 'deep', disabled })
-    depth.onchange = () => commitContractEdit((current) => {
-      const planning = { ...current.planning! }
-      if (depth.checked) planning.depth = 'deep'
-      else delete planning.depth
-      return { ...current, planning }
-    })
-    settings.append(el('div', { class: 'relay-actions relay-planning-defaults' },
-      el('label', { class: 'relay-planning-agent-title' }, depth, 'Deep planning with all three agents'),
-      saveDefaults))
+    settings.append(el('div', { class: 'relay-actions relay-planning-defaults' }, saveDefaults))
     card.append(settings)
   }
 
@@ -882,15 +893,18 @@ function render(workflowOnly = false): void {
   const busyElsewhere = Boolean(state.pluginState?.busy && (!workerForContract || state.pluginState.backgroundTurnElsewhere))
   const isBusy = state.runningAction || Boolean(state.pluginState?.busy) || sessionInProgress
   const verification = parseTestCommandSpec(contract.testCommand)
+  const focused = contract.focusedTestCommand ? parseTestCommandSpec(contract.focusedTestCommand) : null
+  const fullSuitePassed = hasPassingFullSuite(contract, workerForContract?.lastTestRun, workerForContract?.activeRelativePath)
   const verificationReady = workerForContract?.verificationApproval
     ? verification.ok && verification.spec.display === workerForContract.verificationApproval.command
+      && (!focused || (focused.ok && focused.spec.display === workerForContract.verificationApproval.focusedCommand))
     : undefined
   const workerOperation = workerForContract?.operation
   const operation: ContractOperation | undefined = state.startingOperation && workerOperation?.state !== 'running'
     ? { kind: state.startingOperation, state: 'running' } : workerOperation
   const view = getWorkflowView(contract, {
     planning: progress, requiresPlanning: planningRequired, operation, session: workerSession,
-    busyElsewhere, readOnly, verificationReady, error: actionError,
+    busyElsewhere, readOnly, verificationReady, fullSuitePassed, error: actionError,
     needsSavedTarget: !boundToContract || editorTarget?.workspaceId !== state.pluginState?.workspaceId
   })
   const replanWithFindings = canReplanWithFindings(contract)
@@ -902,6 +916,7 @@ function render(workflowOnly = false): void {
     },
     plan: () => revealWorkflowField(document.getElementById('relay-planning-questions') ? 'relay-planning-questions' : 'relay-planning'),
     verification: () => revealWorkflowField('relay-verification'),
+    fullTests: () => void runWorkerAction('relay.runTests'),
     runPlanning: () => void runWorkerAction('relay.runPlanning'),
     runImplement: () => void runWorkerAction('relay.runImplement'),
     runReview: () => void runWorkerAction('relay.runReview'),
@@ -1084,12 +1099,26 @@ function render(workflowOnly = false): void {
     disabled: briefLocked
   })
   testCmdInput.onchange = () => {
-    commitContractEdit((c) => ({ ...c, testCommand: testCmdInput.value.trim() }))
+    commitContractEdit((c) => ({ ...c, testCommand: testCmdInput.value.trim(), lastTestStatus: 'not run' }))
   }
+  const focusedCmdInput = el('input', { class: 'relay-input relay-mono', type: 'text',
+    value: contract.focusedTestCommand ?? '', placeholder: 'e.g. pytest tests/test_usage.py', disabled: briefLocked })
+  focusedCmdInput.onchange = () => {
+    commitContractEdit(c => {
+      const next = { ...c }
+      const cmd = focusedCmdInput.value.trim()
+      if (cmd) next.focusedTestCommand = cmd
+      else delete next.focusedTestCommand
+      return next
+    })
+  }
+  const suggestedFocus = suggestFocusedTestCommand(contract)
+  const useFocus = suggestedFocus ? workflowButton(`Use ${suggestedFocus}`, () =>
+    commitContractEdit(c => ({ ...c, focusedTestCommand: suggestedFocus })), '', briefLocked) : null
   const runTestsBtn = el(
     'button',
     { class: 'relay-btn', disabled: readOnly || isBusy },
-    'Run Tests'
+    'Run full suite'
   )
   runTestsBtn.onclick = () => void runWorkerAction('relay.runTests')
 
@@ -1120,7 +1149,7 @@ function render(workflowOnly = false): void {
 
   const pasteArea = el('textarea', {
     class: 'relay-textarea relay-mono',
-    placeholder: '{"verdict":"FAIL","summary":"...","evidence":"...","counterexample":{"input":"...","expected":"...","actual":"...","fileHint":"..."}}'
+    placeholder: '{"verdict":"FAIL","summary":"...","evidence":"...","findings":[{"id":"issue-1","summary":"...","evidence":"...","input":"...","expected":"...","actual":"...","fileHint":"..."}],"resolvedFindings":[]}'
   })
   pasteArea.value = state.pasteVerdictText
   pasteArea.oninput = () => {
@@ -1130,28 +1159,15 @@ function render(workflowOnly = false): void {
   applyPasteBtn.onclick = () =>
     void runWorkerAction('relay.captureVerdict', { rawText: state.pasteVerdictText })
 
-  const cx = contract.review.counterexample
-  const counterexampleNode = cx
-    ? el(
-        'div',
-        { class: 'relay-banner warning' },
-        el('strong', {}, 'Structured Counterexample'),
-        el(
-          'div',
-          { class: 'relay-kv', style: 'margin-top: 6px;' },
-          el('span', { class: 'relay-kv-key' }, 'Input'),
-          el('span', { class: 'relay-mono' }, cx.input || '-'),
-          el('span', { class: 'relay-kv-key' }, 'Expected'),
-          el('span', {}, cx.expected || '-'),
-          el('span', { class: 'relay-kv-key' }, 'Actual'),
-          el('span', {}, cx.actual || '-'),
-          el('span', { class: 'relay-kv-key' }, 'File Hint'),
-          el('span', { class: 'relay-mono' }, cx.fileHint || '-'),
-          el('span', { class: 'relay-kv-key' }, 'Converted to Test'),
-          el('span', {}, cx.convertedToTest ? 'Yes' : 'No')
-        )
+  const findingNodes = openReviewFindings(contract.review).map(finding =>
+    el('div', { class: 'relay-banner warning' },
+      el('strong', {}, contract.review.findings ? `${finding.id} · ${finding.summary}` : 'Counterexample'),
+      el('div', { class: 'relay-kv', style: 'margin-top: 6px;' },
+        ...[['Evidence', finding.evidence], ['Input', finding.input], ['Expected', finding.expected],
+          ['Actual', finding.actual], ['File', finding.fileHint], ['Added to test targets', finding.convertedToTest ? 'Yes' : 'No']]
+          .flatMap(([key, value]) => [el('span', { class: 'relay-kv-key' }, key!), el('span', {}, value || '-')])
       )
-    : null
+    ))
 
   const scopeDrift = workerForContract?.scopeDrift ?? []
   const scopeDriftNode =
@@ -1201,7 +1217,9 @@ function render(workflowOnly = false): void {
       el('span', { class: 'relay-kv-key' }, 'Evidence'),
       el('span', { class: 'relay-mono' }, contract.review.evidence || '-')
     ),
-    counterexampleNode,
+    ...findingNodes,
+    ...(contract.review.resolvedFindings ?? []).map(item => el('div', { class: 'relay-field' },
+      el('strong', {}, 'Verified fix · ' + item.id), el('span', {}, item.evidence))),
     scopeDriftNode,
     commitHandoffNode,
     state.pasteVerdictOpen
@@ -1223,13 +1241,14 @@ function render(workflowOnly = false): void {
   const next = view.action?.[0]
   const canImplement = !readOnly && !isBusy && validation.ok && (!planningRequired || planningApproved)
   const canReview = !readOnly && !isBusy && (contract.phase !== 'plan' || !planningRequired)
-  const canAccept = !readOnly && !isBusy &&
+  const canAccept = !readOnly && !isBusy && fullSuitePassed &&
     (contract.phase === 'gate' || (!planningRequired && contract.phase !== 'plan' && contract.phase !== 'accepted'))
-  const dockerApproval = verificationReady === false && verification.ok && workerForContract?.workspacePath &&
+  const dockerApproval = verificationReady === false && verification.ok && (!focused || focused.ok) && workerForContract?.workspacePath &&
     workerForContract.activeRelativePath
     ? workflowButton('Approve in Docker', () => void runWorkerAction('relay.approveVerification', {
         workspacePath: workerForContract.workspacePath,
         command: verification.spec.display,
+        ...(focused?.ok ? { focusedCommand: focused.spec.display } : {}),
         mode: 'docker'
       }), '', readOnly || isBusy)
     : null
@@ -1252,7 +1271,7 @@ function render(workflowOnly = false): void {
           canReview && next !== 'runReview' && contract.phase !== 'accepted'
             ? workflowButton('Run Read-Only Review', handlers.runReview) : null,
           canReview && next !== 'fix' && hasCounterexample && canFixMore && contract.phase !== 'fix' && contract.phase !== 'accepted'
-            ? workflowButton('Convert Counterexample & Fix', handlers.fix) : null,
+            ? workflowButton(contract.review.findings ? 'Fix blocking findings' : 'Convert Counterexample & Fix', handlers.fix) : null,
           canAccept && next !== 'accept' ? workflowButton('Accept', handlers.accept) : null,
           !readOnly && !isBusy && next !== 'replan' && contract.phase !== 'plan' && contract.phase !== 'accepted'
             ? workflowButton(replanWithFindings ? 'Replan with Findings' : 'Replan', handlers.replan) : null,
@@ -1288,7 +1307,9 @@ function render(workflowOnly = false): void {
         el('strong', {}, 'Verification'),
         runTestsBtn
       ),
-      el('div', { class: 'relay-list-row' }, testCmdInput),
+      el('label', {}, 'Full suite', testCmdInput),
+      el('label', {}, 'Focused tests for fixes (optional)', focusedCmdInput),
+      useFocus,
       el('div', { class: 'relay-meta' }, `Last run: ${contract.lastTestStatus}`),
       verificationReady === false
         ? el('div', { class: 'relay-banner warning' }, 'Approve the saved command to run verification. For local execution or Docker settings, use the Dorca sidebar.',

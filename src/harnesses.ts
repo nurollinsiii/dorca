@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { RelayContract, ReviewVerdict } from './relay-format'
+import { counterexampleOf, describeReviewFinding, openReviewFindings, parseFindingReport, reviewField } from './review-findings'
 import { PLANNING_HARNESSES, PLANNING_OUTPUT_SCHEMA, type PlanningHarness } from './planning'
 import {
   extractModelEffortSuffix,
@@ -50,19 +51,26 @@ export const REVIEW_VERDICT_JSON_SCHEMA = JSON.stringify({
     verdict: { type: 'string', enum: ['PASS', 'FAIL'] },
     summary: { type: 'string' },
     evidence: { type: 'string' },
-    counterexample: {
-      type: ['object', 'null'],
-      additionalProperties: false,
-      properties: {
-        input: { type: 'string' },
-        expected: { type: 'string' },
-        actual: { type: 'string' },
-        fileHint: { type: 'string' }
-      },
-      required: ['input', 'expected', 'actual', 'fileHint']
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          id: { type: 'string' }, summary: { type: 'string' }, evidence: { type: 'string' },
+          input: { type: 'string' }, expected: { type: 'string' }, actual: { type: 'string' }, fileHint: { type: 'string' }
+        },
+        required: ['id', 'summary', 'evidence', 'input', 'expected', 'actual', 'fileHint']
+      }
+    },
+    resolvedFindings: {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        properties: { id: { type: 'string' }, evidence: { type: 'string' } }, required: ['id', 'evidence']
+      }
     }
   },
-  required: ['verdict', 'summary', 'evidence']
+  required: ['verdict', 'summary', 'evidence', 'findings', 'resolvedFindings']
 })
 
 const HARNESS_META: Record<
@@ -460,6 +468,8 @@ export interface TurnPromptBuildOptions {
   contractRelativePath: string
   gitDiff?: string
   scopeDriftFiles?: readonly string[]
+  testCommand?: string
+  testKind?: 'focused' | 'full'
   testExitCode?: number | null
   testOutput?: string
 }
@@ -485,12 +495,13 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
         contract.approvedPlan.text]
     : []
 
+  const openFindings = openReviewFindings(contract.review)
   if (role === 'review') {
     const diffText = sanitizeMultilineOutput(options.gitDiff || '(no git diff)', 14_000)
     const testResultSummary =
-      options.testExitCode === undefined || options.testExitCode === null
+      options.testExitCode === undefined && !options.testOutput
         ? 'Tests were not executed.'
-        : `Exit code: ${options.testExitCode}\n\n${sanitizeMultilineOutput(options.testOutput || '(no output)', 8000)}`
+        : `Exit code: ${options.testExitCode ?? 'unavailable'}\n\n${sanitizeMultilineOutput(options.testOutput || '(no output)', 16_000)}`
 
     const scopeDriftBlock =
       options.scopeDriftFiles && options.scopeDriftFiles.length > 0
@@ -511,7 +522,9 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
       `- You are the **Read-Only Reviewer** in a clean session.`,
       `- **NEVER edit, create, or delete files.** Do not modify git state.`,
       `- Use the supplied test results. Inspect relevant source and tests with read-only tools when available.`,
-      `- If the change misses the goal or an edge case, introduces a regression, or fails verification, set \`verdict: "FAIL"\` and return a concrete **structured counterexample** (\`input\`, \`expected\`, \`actual\`, \`fileHint\`).`,
+      '- Report every independent blocking issue in findings. Each needs a stable ID (letters, digits, dashes or underscores), its evidence, and a reproducible counterexample. Reuse the prior ID for another instance of the same issue.',
+      '- For each previously open ID, report the still-open finding or put its ID and concrete verification evidence in resolvedFindings. PASS requires no open findings.',
+      ...(openFindings.length ? ['', '## Previously open findings to verify', ...openFindings.map(describeReviewFinding)] : []),
       '',
       '## Code review checks',
       '- Trace the actual changes from the normal entry point through affected callers and data. Compare behavior to the approved plan and check what existing users or callers depend on.',
@@ -531,8 +544,9 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
       diffText,
       '```',
       '',
-      `## Real Test Result (\`${contract.testCommand || 'n/a'}\`)`,
+      `## Real Test Result (\`${options.testCommand || contract.testCommand || 'n/a'}\`)`,
       '```text',
+      ...(options.testKind ? [`Coverage: ${options.testKind} test run.`] : []),
       testResultSummary,
       '```',
       '',
@@ -544,12 +558,11 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
           verdict: 'PASS | FAIL',
           summary: 'Concise 1-2 sentence explanation',
           evidence: 'Relevant files or symbols inspected, verification results, and any material gaps',
-          counterexample: {
-            input: 'Concrete failing input or scenario (or empty string if PASS)',
-            expected: 'Expected behavior',
-            actual: 'Observed behavior',
-            fileHint: 'relative/path/to/file.ts:line'
-          }
+          findings: [{
+            id: 'stable-issue-id', summary: 'Blocking behavior', evidence: 'Relevant observation or failed test',
+            input: 'Concrete input', expected: 'Expected behavior', actual: 'Observed behavior', fileHint: 'path:line'
+          }],
+          resolvedFindings: []
         },
         null,
         2
@@ -559,19 +572,12 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
     ].join('\n')
   }
 
-  const cx = contract.review.counterexample
-  const fixBlock =
-    role === 'fix' && cx
-      ? [
-          '',
-          `## Counterexample To Fix (Round ${contract.fixRound}/${contract.maxFixRounds})`,
-          `- Input: ${cx.input || '-'}`,
-          `- Expected: ${cx.expected || '-'}`,
-          `- Actual: ${cx.actual || '-'}`,
-          `- File Hint: ${cx.fileHint || '-'}`,
-          '- First add or update a regression test for this counterexample, then fix the code.'
-        ]
-      : []
+  const fixBlock = role === 'fix' ? [
+    '', `## Blocking findings to fix (Round ${contract.fixRound}/${contract.maxFixRounds})`,
+    ...openFindings.map(describeReviewFinding),
+    'Add or update a regression test for each open ID. Implement the shared rule where cases have the same cause. Report the test exercised for each ID.',
+    ...(contract.fixRound > 1 ? ['A previous fix was insufficient. Revisit the underlying rule and cover its boundaries, including earlier counterexamples.'] : [])
+  ] : []
 
   return [
     `# Agent Relay — ${role === 'fix' ? `Fix Round (${contract.fixRound}/${contract.maxFixRounds})` : 'Implement'} Turn`,
@@ -593,6 +599,11 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
     edgeCaseList,
     ...approvedPlan,
     ...fixBlock,
+    ...(role === 'fix' && options.testOutput ? [
+      '', `## Previous verification (${options.testKind ?? 'full'} · ${options.testCommand})`,
+      `Exit code: ${options.testExitCode ?? 'unknown'}`,
+      '```text', sanitizeMultilineOutput(options.testOutput, 16_000), '```'
+    ] : []),
     ''
   ].join('\n')
 }
@@ -913,8 +924,20 @@ function coerceVerdictObject(obj: Record<string, unknown>): ReviewVerdict | null
     return null
   }
 
-  const summary = sanitizeUntrustedText(String(obj.summary ?? ''), 800)
-  const evidence = sanitizeUntrustedText(String(obj.evidence ?? ''), 1200)
+  const summary = reviewField(String(obj.summary ?? ''), 800)
+  const evidence = reviewField(String(obj.evidence ?? ''), 1200)
+
+  if ('findings' in obj || 'resolvedFindings' in obj) {
+    const report = parseFindingReport(obj.findings, obj.resolvedFindings ?? [])
+    if (!report || (rawVerdict === 'PASS') !== (report.findings.length === 0)) return null
+    return {
+      verdict: rawVerdict,
+      summary: summary || (rawVerdict === 'PASS' ? 'All checks passed.' : 'Review failed.'),
+      evidence,
+      counterexample: report.findings[0] ? counterexampleOf(report.findings[0]) : null,
+      ...report
+    }
+  }
 
   let counterexample: ReviewVerdict['counterexample'] = null
   const rawCx =
@@ -923,10 +946,10 @@ function coerceVerdictObject(obj: Record<string, unknown>): ReviewVerdict | null
       : null
 
   if (rawCx) {
-    const input = sanitizeUntrustedText(String(rawCx.input ?? ''), 600)
-    const expected = sanitizeUntrustedText(String(rawCx.expected ?? ''), 600)
-    const actual = sanitizeUntrustedText(String(rawCx.actual ?? ''), 600)
-    const fileHint = sanitizeUntrustedText(String(rawCx.fileHint ?? ''), 200)
+    const input = reviewField(String(rawCx.input ?? ''), 600)
+    const expected = reviewField(String(rawCx.expected ?? ''), 600)
+    const actual = reviewField(String(rawCx.actual ?? ''), 600)
+    const fileHint = reviewField(String(rawCx.fileHint ?? ''), 200)
     if (input || expected || actual || fileHint) {
       counterexample = {
         input,

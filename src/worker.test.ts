@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { REVIEW_VERDICT_MARKER_END, REVIEW_VERDICT_MARKER_START } from './harnesses'
-import { DEFAULT_PLANNING, PLANNING_DEFAULTS_KEY, getPlanningSteps, parsePlanningOutput, planningConfigFields, type PlanningConfig } from './planning'
+import { DEFAULT_PLANNING, PLANNING_DEFAULTS_KEY, applyPlanningPreset, getPlanningSteps, parsePlanningConfig, parsePlanningOutput, planningConfigFields, type PlanningConfig } from './planning'
 import { createDefaultRelayContract, isNewRelayTemplate, parseRelayMarkdown, serializeRelayMarkdown } from './relay-format'
 import * as workerModule from './worker'
 import { detectDefaultTestCommand, executeHeadlessCommand, setExecRunnerForTests, setOrcaCliRunnerForTests, setTestRunnerForTests } from './worker'
@@ -145,6 +145,57 @@ test('startup and workspace notifications acknowledge before discovery, and term
   }
 })
 
+test('fix review runs the approved focused command and the gate requires a successful full run on this contract', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-focused-suite-'))
+  const rel = 'suite.relay.md'
+  const contract = createDefaultRelayContract({
+    id: 'suite', phase: 'fix', fixRound: 1, testCommand: 'pytest', focusedTestCommand: 'pytest tests/test_usage.py',
+    reviewMode: 'interactive', reviewer: { harness: 'codex', model: '', effort: 'default' }
+  })
+  writeFileSync(path.join(root, rel), serializeRelayMarkdown(contract))
+  const worker = await mountWorker(workerModule, { host: createWorkspaceHost(root) })
+  const seen: string[] = []
+  let exitCode = 0
+  setTestRunnerForTests(async (_root, cmd, policy) => {
+    assert.equal(cmd, policy.command)
+    seen.push(cmd)
+    return { exitCode, stdout: exitCode ? 'FAILED tests/foo.py::test_x - assertion' : 'passed', stderr: '' }
+  })
+  setOrcaCliRunnerForTests(async () => ({ ok: true, result: { outcome: { kind: 'terminal', handle: 'term-suite' } } }))
+  setExecRunnerForTests(async () => ({ exitCode: 0, stdout: '', stderr: '' }))
+  try {
+    const owner = { workspaceId: 'ws-test-1', workspacePath: root, relativePath: rel, relayId: contract.id }
+    const approval = { ...owner, mode: 'docker' as const, command: contract.testCommand }
+    const changed = await worker.request('relay.approveVerification', { ...approval, focusedCommand: 'pytest tests/other.py' })
+    assert.equal(changed.ok, false)
+    const ok = await worker.request('relay.approveVerification', { ...approval, focusedCommand: contract.focusedTestCommand! })
+    assert.equal(ok.ok, true, ok.message)
+    const checked = await worker.request('relay.runReview', owner)
+    assert.equal(checked.ok, true, checked.message)
+    assert.deepEqual(seen, [contract.focusedTestCommand])
+    assert.equal(checked.state.lastTestRun?.kind, 'focused')
+    const capture = await worker.request('relay.captureVerdict', { ...owner, rawText: '{"verdict":"PASS","summary":"fixed","evidence":"reviewed"}' })
+    assert.equal(capture.ok, true, capture.message)
+    const gate = () => worker.request('relay.gateDecision', { ...owner, decision: 'accept' })
+    assert.equal((await gate()).ok, false, 'Focused pass does not satisfy full suite')
+    exitCode = 1
+    assert.equal((await worker.request('relay.runTests', owner)).ok, false)
+    assert.equal((await gate()).ok, false, 'Full suite must pass')
+    exitCode = 0
+    const full = await worker.request('relay.runTests', owner)
+    assert.equal(full.state.lastTestRun?.kind, 'full')
+    assert.deepEqual(seen, ['pytest tests/test_usage.py', 'pytest', 'pytest'])
+    const acceptance = await gate()
+    assert.equal(acceptance.ok, true, acceptance.message)
+  } finally {
+    setTestRunnerForTests(null)
+    setOrcaCliRunnerForTests(null)
+    setExecRunnerForTests(null)
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('verification approval binds the exact saved command and selected workspace', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'dorca-verification-'))
   const relativePath = 'verify.relay.md'
@@ -234,7 +285,7 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
     writeFileSync(relayFile, originalMarkdown)
     const diskInput = { relayId: contract.id, relativePath }
     // The custom editor sends its current buffer before Orca saves it to disk.
-    const input = { ...diskInput, contract: { ...contract, planning: DEFAULT_PLANNING } }
+    const input = { ...diskInput, contract: { ...contract, planning: parsePlanningConfig({}) } }
     const providers: string[] = []
     const notesReceived: string[] = []
     const legacyQuestion = 'Should existing backslash escapes stay intact?'
@@ -395,16 +446,20 @@ test('planning preserves a long plain question and flags invalid answer choices'
 })
 
 test('planning uses only enabled agents in the initial run and refinements', async () => {
-  assert.deepEqual(getPlanningSteps(DEFAULT_PLANNING).map(({ slot }) => slot),
+  const team = applyPlanningPreset(DEFAULT_PLANNING, 'team')
+  assert.deepEqual(getPlanningSteps(DEFAULT_PLANNING).map(({ slot }) => slot), ['drafter'])
+  assert.deepEqual(getPlanningSteps(team).map(({ slot }) => slot),
     ['drafter', 'critic', 'drafter', 'synthesizer'])
-  assert.deepEqual(getPlanningSteps(DEFAULT_PLANNING, false, true).map(({ slot }) => slot),
+  assert.deepEqual(getPlanningSteps(team, false, true).map(({ slot }) => slot),
     ['drafter', 'critic', 'synthesizer'])
-  assert.equal(getPlanningSteps({ ...DEFAULT_PLANNING, depth: 'deep' }).length, 8)
+  const deep = applyPlanningPreset(team, 'deep')
+  assert.equal(getPlanningSteps(deep).length, 8)
+  assert.deepEqual(applyPlanningPreset(deep, 'small'), DEFAULT_PLANNING)
   const withoutCritic: PlanningConfig = {
-    ...DEFAULT_PLANNING, critic: { ...DEFAULT_PLANNING.critic, disabled: true }
+    ...team, critic: { ...team.critic, disabled: true }
   }
   const withoutSynthesizer: PlanningConfig = {
-    ...DEFAULT_PLANNING, synthesizer: { ...DEFAULT_PLANNING.synthesizer, disabled: true }
+    ...team, synthesizer: { ...team.synthesizer, disabled: true }
   }
   for (const refinement of [false, true]) {
     assert.deepEqual(getPlanningSteps(withoutCritic, refinement).map(({ slot }) => slot), ['drafter', 'synthesizer'])
@@ -444,6 +499,8 @@ test('planning uses only enabled agents in the initial run and refinements', asy
     assert.equal(revised.state.planningProgress?.totalTurns, 2)
     assert.equal(prompts.length, 2)
     assert.match(prompts[0]!, /Synthesize the final implementation plan/)
+    assert.match(prompts[0]!, /one independently verifiable deliverable/)
+    assert.match(prompts[0]!, /optional additions as deferred follow-ups outside the proposed scope/)
     assert.match(prompts[1]!, /Cover existing examples/)
     assert.match(prompts[1]!, /Synthesize the final implementation plan/)
     const approved = await worker.request('relay.approvePlan', input)
@@ -509,8 +566,11 @@ test('creating a contract twice opens a clean file and both creation paths use s
       const existingPath = path.join(wsDir, 'harness-defaults.relay.md')
       writeFileSync(existingPath, original)
 
+      const fresh = parseRelayMarkdown((await worker.request('relay.newContractDraft')).markdown).contract!
+      assert.deepEqual(fresh.planning, DEFAULT_PLANNING)
+      assert.equal(getPlanningSteps(fresh.planning!).length, 1)
       const preset: PlanningConfig = {
-        ...DEFAULT_PLANNING,
+        ...parsePlanningConfig({}),
         drafter: { ...DEFAULT_PLANNING.drafter, model: 'opus', effort: 'high' },
         critic: { ...DEFAULT_PLANNING.critic, disabled: true }
       }
@@ -833,6 +893,14 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
     assert.equal(postAutoState.activeContract?.phase, 'gate')
     assert.equal(readFileSync(otherPath, 'utf8'), otherMarkdown)
 
+    // A failed verification cannot be overridden at the gate. Verify the full suite before accepting.
+    const blocked = await worker.request('relay.gateDecision', { relayId: validContract.id, decision: 'accept' })
+    assert.equal(blocked.ok, false)
+    assert.match(blocked.message, /full verification suite/)
+    setTestRunnerForTests(async () => ({ exitCode: 0, stdout: 'All tests passed', stderr: '' }))
+    const finalTests = await worker.request('relay.runTests', { relayId: validContract.id })
+    assert.equal(finalTests.ok, true, finalTests.message)
+
     // 10. Human Gate: Accept cleans up temporary .turn.md and returns suggestedCommitMessage
     const acceptRes = await worker.request('relay.gateDecision', {
       relayId: validContract.id,
@@ -940,7 +1008,7 @@ test('a failed headless Fix preserves its round and the error survives a worker 
   const relativePath = 'fix-retry.relay.md'
   const file = path.join(root, relativePath)
   const host = createWorkspaceHost(root, { customCommandTemplate: 'test-review-cli {promptFile}' })
-  const original = serializeRelayMarkdown(createDefaultRelayContract({
+  let original = serializeRelayMarkdown(createDefaultRelayContract({
     id: 'fix-retry',
     phase: 'review',
     implementMode: 'headless',
@@ -958,6 +1026,10 @@ test('a failed headless Fix preserves its round and the error survives a worker 
     })
     const firstWorker = await mountWorker(workerModule, { host })
     try {
+      setTestRunnerForTests(async () => ({ exitCode: 0, stdout: 'passed', stderr: '' }))
+      const verification = await firstWorker.request('relay.runTests', { relativePath })
+      assert.equal(verification.ok, true, verification.message)
+      original = readFileSync(file, 'utf8')
       const attempt = await firstWorker.request('relay.convertCounterexampleAndFix', { relativePath })
       assert.equal(attempt.ok, false)
       assert.match(attempt.message, /Fix CLI stopped before completing/)
@@ -972,6 +1044,10 @@ test('a failed headless Fix preserves its round and the error survives a worker 
     try {
       const recovered = await secondWorker.request('relay.getState')
       assert.match(recovered.lastError ?? '', /Fix CLI stopped before completing/)
+      assert.equal(recovered.lastTestRun?.superseded, true)
+      const staleGate = await secondWorker.request('relay.gateDecision', { relativePath, decision: 'accept' })
+      assert.equal(staleGate.ok, false)
+      assert.match(staleGate.message, /full verification suite/)
       const retried = await secondWorker.request('relay.convertCounterexampleAndFix', { relativePath })
       assert.equal(retried.ok, true, retried.message)
       assert.equal(retried.state.activeContract?.fixRound, 1)
@@ -980,6 +1056,7 @@ test('a failed headless Fix preserves its round and the error survives a worker 
       await secondWorker.deactivate()
     }
   } finally {
+    setTestRunnerForTests(null)
     setExecRunnerForTests(null)
     rmSync(root, { recursive: true, force: true })
   }
@@ -1247,6 +1324,37 @@ test('headless Implement and Fix acknowledge before exit and auto-review the sta
     process.env.PATH = previousPath
     setExecRunnerForTests(null)
     setTestRunnerForTests(null)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a pasted verdict records two blockers and a partially verified PASS keeps the remaining blocker open', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-paste-findings-'))
+  const relativePath = 'review.relay.md'
+  const file = path.join(root, relativePath)
+  const contract = createDefaultRelayContract({ id: 'review-findings', phase: 'review' })
+  writeFileSync(file, serializeRelayMarkdown(contract))
+  const worker = await mountWorker(workerModule, { host: createWorkspaceHost(root) })
+  const issue = (id: string) => ({ id, summary: 'Missing ' + id, evidence: 'Regression failed',
+    input: id, expected: 'True', actual: 'False', fileHint: id + '.ts' })
+  const capture = (raw: object) => worker.request('relay.captureVerdict', { relativePath, rawText: JSON.stringify(raw) })
+  try {
+    const failure = { verdict: 'FAIL', summary: 'Two failures', evidence: 'Two test cases',
+      findings: [issue('first'), issue('second')], resolvedFindings: [] }
+    const received = await capture(failure)
+    assert.equal(received.ok, true, received.message)
+    const partial = { verdict: 'PASS', summary: 'Fixed first issue', evidence: 'Verified first case',
+      findings: [], resolvedFindings: [{ id: 'first', evidence: 'First test passes' }] }
+    const result = await capture(partial)
+    assert.equal(result.ok, true, result.message)
+    assert.equal(result.state.activeContract?.review.verdict, 'FAIL')
+    assert.equal((await capture(partial)).ok, true)
+    const saved = parseRelayMarkdown(readFileSync(file, 'utf8')).contract!
+    assert.equal(saved.phase, 'review')
+    assert.deepEqual(saved.review.findings?.map(f => f.id), ['second'])
+    assert.equal(saved.handoffLog.filter(entry => entry.includes('[review]')).length, 2)
+  } finally {
+    await worker.deactivate()
     rmSync(root, { recursive: true, force: true })
   }
 })
