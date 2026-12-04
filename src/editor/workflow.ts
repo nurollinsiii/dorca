@@ -80,10 +80,13 @@ export function getWorkflowView(contract: RelayContract, context: WorkflowContex
   if (context.readOnly) return { step, tone: 'attention', title: 'Read-only contract', detail: 'Open an editable workspace to continue.' }
   if (operation?.state === 'running' || planning?.status === 'running') {
     const [runningStep, title] = RUNNING[operation?.kind ?? 'plan']
-    const detail = runningStep === 'plan' && planning?.currentAgent
-      ? `Turn ${planning.contributions.length + 1} of ${planning.totalTurns} · ${planning.currentAgent.model || planning.currentAgent.harness}`
-      : undefined
-    return { step: runningStep, tone: 'working', title, ...(detail ? { detail } : {}) }
+    if (planning?.status === 'running' && planning.currentAgent && (operation?.kind ?? 'plan') === 'plan') {
+      const started = planning.startedAt ? new Date(planning.startedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : undefined
+      const detail = [`Turn ${planning.contributions.length + 1} of ${planning.totalTurns}`,
+        planning.currentAgent.model || planning.currentAgent.harness, started && `Started ${started}`].filter(Boolean).join(' · ')
+      return { step: 'plan', tone: 'working', title: planning.currentActivity || title, detail }
+    }
+    return { step: runningStep, tone: 'working', title }
   }
   if (context.busyElsewhere) return { step, tone: 'attention', title: 'Dorca is working on another contract', detail: 'Open that contract to view or stop its run.' }
   if (sessionIsActive && session.state === 'working') {

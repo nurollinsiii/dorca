@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { REVIEW_VERDICT_MARKER_END, REVIEW_VERDICT_MARKER_START } from './harnesses'
-import { DEFAULT_PLANNING, PLANNING_DEFAULTS_KEY, getPlanningSteps, planningConfigFields, type PlanningConfig } from './planning'
+import { DEFAULT_PLANNING, PLANNING_DEFAULTS_KEY, getPlanningSteps, parsePlanningOutput, planningConfigFields, type PlanningConfig } from './planning'
 import { createDefaultRelayContract, isNewRelayTemplate, parseRelayMarkdown, serializeRelayMarkdown } from './relay-format'
 import * as workerModule from './worker'
 import { detectDefaultTestCommand, setExecRunnerForTests, setOrcaCliRunnerForTests, setTestRunnerForTests } from './worker'
@@ -113,6 +113,15 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
     const input = { ...diskInput, contract: { ...contract, planning: DEFAULT_PLANNING } }
     const providers: string[] = []
     const notesReceived: string[] = []
+    const legacyQuestion = 'Should existing backslash escapes stay intact?'
+    const choiceQuestion = {
+      question: 'What should the parser do with an unknown escape? ' + 'Consider existing quoted input. '.repeat(14) + 'Which rule should take precedence?',
+      options: [
+        { label: 'Preserve it', explanation: 'Existing files rely on round trips.' },
+        { label: 'Reject it', explanation: 'Report unsupported escapes immediately.' }
+      ]
+    }
+    const writtenAnswer = 'Keep the original input. '.repeat(180) + 'Preserve original escapes.'
     let failedOnce = false
     let implementationCalls = 0
     setExecRunnerForTests(async (command, args) => {
@@ -158,7 +167,7 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
         assessment: provider === 'agy' ? 'agree' : 'not_applicable',
         evidence: provider === 'agy' ? ['src/parser.mjs:parseValue'] : [],
         scope: [], edgeCases: [], testCommand: '',
-        openQuestions: providers.length === 1 ? ['Should existing backslash escapes stay intact?'] : []
+        openQuestions: providers.length === 1 ? [legacyQuestion, choiceQuestion] : []
       })
       const stdout = provider === 'codex'
         ? ['{"type":"thread.started"}', JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: reply } }),
@@ -173,10 +182,19 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
     const awaitingAnswer = await worker.request('relay.runPlanning', input)
     assert.equal(awaitingAnswer.ok, true)
     assert.equal(awaitingAnswer.state.planningProgress?.status, 'clarification')
-    assert.deepEqual(awaitingAnswer.state.planningProgress?.clarificationQuestions, ['Should existing backslash escapes stay intact?'])
+    assert.deepEqual(awaitingAnswer.state.planningProgress?.clarificationQuestions, [legacyQuestion, choiceQuestion])
+    assert.equal(awaitingAnswer.state.planningProgress?.contributions[0]?.activity, 'Tracing current behavior and drafting the plan')
     assert.deepEqual(providers, ['claude'])
     assert.match((await worker.request('relay.runPlanning', input)).message, /Answer the draft questions/)
-    const paused = await worker.request('relay.runPlanning', { ...input, feedback: 'Preserve original escapes.' })
+    const answers = [
+      { question: legacyQuestion, answer: writtenAnswer },
+      { question: choiceQuestion.question, answer: 'Preserve it — Existing files rely on round trips.' }
+    ]
+    for (const invalid of [answers.slice(0, 1), [...answers].reverse(), [answers[0], { question: choiceQuestion.question, answer: ' ' }]]) {
+      assert.equal((await worker.request('relay.runPlanning', { ...input, answers: invalid })).ok, false)
+    }
+    assert.deepEqual(providers, ['claude'])
+    const paused = await worker.request('relay.runPlanning', { ...input, answers })
     assert.equal(paused.ok, false)
     assert.match(paused.message, /Planning turn 2.*Provider rate limit/)
     assert.equal(paused.state.planningProgress?.contributions.length, 1)
@@ -190,9 +208,12 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
     const resumed = await worker.request('relay.runPlanning', input)
     assert.equal(resumed.ok, true)
     assert.equal(resumed.state.planningProgress?.status, 'ready')
+    assert.equal(resumed.state.planningProgress?.contributions.at(-1)?.activity, 'Preparing the final plan for approval')
     assert.deepEqual(providers, ['claude', 'agy', 'agy', 'codex'])
     assert.match(notesReceived[2]!, /Finding from turn 1/)
-    assert.match(notesReceived[2]!, /Preserve original escapes/)
+    assert.ok(notesReceived[2]!.includes(writtenAnswer))
+    assert.ok(notesReceived[2]!.includes(choiceQuestion.question))
+    assert.ok(notesReceived[2]!.includes(answers[1]!.answer))
     const initialToken = resumed.state.planningProgress?.proposalToken
     assert.ok(initialToken)
     assert.match((await worker.request('relay.approvePlan', {
@@ -200,7 +221,9 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
     })).message, /Answer the open questions/)
     assert.equal(implementationCalls, 0)
 
-    const refined = await worker.request('relay.runPlanning', { ...input, feedback: 'Include a test for a trailing comma.' })
+    const finalAnswers = [{ question: 'Should trailing commas be supported?', answer: 'Include a test for a trailing comma.' }]
+    assert.equal((await worker.request('relay.runPlanning', { ...input, proposalToken: 'stale', answers: finalAnswers })).ok, false)
+    const refined = await worker.request('relay.runPlanning', { ...input, proposalToken: initialToken, answers: finalAnswers })
     assert.equal(refined.ok, true)
     assert.equal(refined.state.planningProgress?.contributions.length, 6)
     assert.match(notesReceived.at(-1)!, /Include a test for a trailing comma/)
@@ -237,6 +260,14 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
     setExecRunnerForTests(null)
     rmSync(wsDir, { recursive: true, force: true })
   }
+})
+
+test('planning preserves a long plain question and flags invalid answer choices', () => {
+  const question = 'Which behavior should apply? ' + 'Repeated context. '.repeat(25) + 'Include the final choice?'
+  const reply = { notes: 'Draft', scope: [], edgeCases: [], testCommand: '', openQuestions: [question] }
+  assert.deepEqual(parsePlanningOutput(JSON.stringify(reply))?.proposal?.openQuestions, [question])
+  const invalid = { ...reply, openQuestions: [{ question, options: [{ label: 'A' }, { label: 'B' }] }] }
+  assert.throws(() => parsePlanningOutput(JSON.stringify({ response: JSON.stringify(invalid) })), /planning choice is incomplete/)
 })
 
 test('planning uses only enabled agents in the initial run and refinements', async () => {

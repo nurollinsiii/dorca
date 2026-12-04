@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "dorca",
   "name": "Dorca",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "author": {
     "name": "nurollinsiii",
     "url": "https://github.com/nurollinsiii"
@@ -273,6 +273,12 @@
       "path": "assets/dorca-sequential-planning.png",
       "alt": "Dorca contract editor with a sample goal, edge case, and three sequential planning agents.",
       "caption": "Give the planning agents a goal and review the plan they produce.",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/dorca-planning-questions.png",
+      "alt": "First of three planning questions with suggested answers, a recommendation, and a write-in option.",
+      "caption": "Answer each question and use Back to revise a choice before continuing planning.",
       "theme": "dark"
     },
     {

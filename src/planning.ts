@@ -27,32 +27,32 @@ export const DEFAULT_PLANNING: PlanningConfig = {
   synthesizer: { harness: 'codex', model: 'gpt-6.2-astra', effort: 'max' }
 }
 
-type PlanningStep = { slot: PlanningSlot; task: string }
+type PlanningStep = { slot: PlanningSlot; activity: string; task: string }
 
 const FINAL_PLAN_TASK = 'Synthesize the final implementation plan. Include ordered changes, specific files or symbols, edge cases, verification, and any unresolved decisions for the human.'
 const DRAFT_PLAN_TASK = 'Trace the current behavior from its entry point through the relevant code and existing tests. Identify what can be reused, what must change, and which assumptions need evidence.'
 const CRITIQUE_PLAN_TASK = 'Independently trace the affected path in the repository. Check that the draft achieves the goal, reuses working behavior, and covers edge cases and verification. Identify simpler changes or avoidable runtime and maintenance costs when they matter.'
 
 const REFINEMENT_STEPS: readonly PlanningStep[] = [
-  { slot: 'drafter', task: 'Revise the proposal using the human feedback and the previous synthesis.' },
-  { slot: 'critic', task: `${CRITIQUE_PLAN_TASK} Check the revision against the human feedback and flag any regressions.` },
-  { slot: 'synthesizer', task: 'Produce the final revised implementation plan. Reconcile the feedback and critiques.' }
+  { slot: 'drafter', activity: 'Revising the plan from your feedback', task: 'Revise the proposal using the human feedback and the previous synthesis.' },
+  { slot: 'critic', activity: 'Checking the revision against your feedback', task: `${CRITIQUE_PLAN_TASK} Check the revision against the human feedback and flag any regressions.` },
+  { slot: 'synthesizer', activity: 'Preparing the revised plan for approval', task: 'Produce the final revised implementation plan. Reconcile the feedback and critiques.' }
 ]
 
 const PLANNING_STEPS: readonly PlanningStep[] = [
-  { slot: 'drafter', task: DRAFT_PLAN_TASK },
-  { slot: 'critic', task: CRITIQUE_PLAN_TASK },
-  { slot: 'drafter', task: 'Respond to the critique and revise the plan. Explain which disagreements the evidence resolved.' },
-  { slot: 'critic', task: 'Recheck the revised plan and identify remaining disagreements, missing edge cases, and verification gaps.' },
-  { slot: 'synthesizer', task: 'Join as a fresh third perspective. Verify important claims and recommend how to resolve remaining disagreements.' },
-  { slot: 'drafter', task: 'Revise the proposal in light of the third perspective. Keep unresolved tradeoffs visible.' },
-  { slot: 'critic', task: 'Check the revised proposal against the goal, scope, edge cases, and repository evidence one last time.' },
-  { slot: 'synthesizer', task: FINAL_PLAN_TASK }
+  { slot: 'drafter', activity: 'Tracing current behavior and drafting the plan', task: DRAFT_PLAN_TASK },
+  { slot: 'critic', activity: 'Checking the draft against the repository', task: CRITIQUE_PLAN_TASK },
+  { slot: 'drafter', activity: 'Revising the draft after critique', task: 'Respond to the critique and revise the plan. Explain which disagreements the evidence resolved.' },
+  { slot: 'critic', activity: 'Checking the revision for edge cases and verification gaps', task: 'Recheck the revised plan and identify remaining disagreements, missing edge cases, and verification gaps.' },
+  { slot: 'synthesizer', activity: 'Verifying disputed claims with a fresh review', task: 'Join as a fresh third perspective. Verify important claims and recommend how to resolve remaining disagreements.' },
+  { slot: 'drafter', activity: 'Revising the proposal after independent review', task: 'Revise the proposal in light of the third perspective. Keep unresolved tradeoffs visible.' },
+  { slot: 'critic', activity: 'Checking the final scope, edge cases, and evidence', task: 'Check the revised proposal against the goal, scope, edge cases, and repository evidence one last time.' },
+  { slot: 'synthesizer', activity: 'Preparing the final plan for approval', task: FINAL_PLAN_TASK }
 ]
 
 const FOCUSED_STEPS: readonly PlanningStep[] = [
   PLANNING_STEPS[0]!,
-  { slot: 'critic', task: `${CRITIQUE_PLAN_TASK} Mark the assessment as "agree" only after citing the files or symbols you checked and resolving material gaps. Otherwise mark "changes_needed".` },
+  { slot: 'critic', activity: 'Checking the draft and deciding whether it needs revision', task: `${CRITIQUE_PLAN_TASK} Mark the assessment as "agree" only after citing the files or symbols you checked and resolving material gaps. Otherwise mark "changes_needed".` },
   PLANNING_STEPS[2]!,
   PLANNING_STEPS.at(-1)!
 ]
@@ -67,23 +67,51 @@ export function getPlanningSteps(config: PlanningConfig, refinement = false, ski
   if (!config.critic.disabled) {
     return [draft, steps[1]!, {
       slot: 'drafter',
-      task: `Evaluate the critic's findings and resolve them against the repository evidence. ${FINAL_PLAN_TASK}`
+      activity: 'Resolving the critique and preparing the final plan', task: `Evaluate the critic's findings and resolve them against the repository evidence. ${FINAL_PLAN_TASK}`
     }]
   }
   if (!config.synthesizer.disabled) {
     return [draft, {
       slot: 'synthesizer',
-      task: `Independently verify the draft against the repository. Resolve discrepancies and surface remaining tradeoffs. ${FINAL_PLAN_TASK}`
+      activity: 'Verifying the draft and preparing the final plan', task: `Independently verify the draft against the repository. Resolve discrepancies and surface remaining tradeoffs. ${FINAL_PLAN_TASK}`
     }]
   }
-  return [{ slot: 'drafter', task: `${draft.task} ${FINAL_PLAN_TASK}` }]
+  return [{ slot: 'drafter', activity: 'Preparing the plan for approval', task: `${draft.task} ${FINAL_PLAN_TASK}` }]
+}
+
+/** Older saved checkpoints and planner replies contain plain question strings. */
+export type PlanningQuestion = string | {
+  question: string
+  options: { label: string; explanation: string }[]
+}
+
+export function questionText(question: PlanningQuestion): string {
+  return typeof question === 'string' ? question : question.question
+}
+
+export interface PlanningAnswer { question: string; answer: string }
+
+export function formatPlanningAnswers(questions: PlanningQuestion[], answers: PlanningAnswer[]): string {
+  if (!Array.isArray(answers) || !questions.length || answers.length !== questions.length) {
+    throw new Error('The questions have changed. Check the current planning questions before continuing.')
+  }
+  return questions.map((q, index) => {
+    const reply = answers[index]
+    const prompt = questionText(q)
+    if (reply?.question !== prompt || typeof reply.answer !== 'string') {
+      throw new Error('The questions have changed. Check the current planning questions before continuing.')
+    }
+    const answer = sanitizeMultilineOutput(reply.answer, Infinity).trim()
+    if (!answer) throw new Error(`Choose or write an answer to question ${index + 1}.`)
+    return `${index + 1}. ${prompt}\nAnswer: ${answer}`
+  }).join('\n\n')
 }
 
 export interface PlanningProposal {
   scope: string[]
   edgeCases: string[]
   testCommand: string
-  openQuestions: string[]
+  openQuestions: PlanningQuestion[]
 }
 
 export type ProposedField = 'scope' | 'edgeCases' | 'testCommand'
@@ -95,11 +123,12 @@ interface PlanningOutput {
 }
 
 export interface PlanningContribution {
+  activity?: string
   agent: PlanningAgent
   notes: string
   elapsedMs: number
   proposal?: PlanningProposal
-  clarificationQuestions?: string[]
+  clarificationQuestions?: PlanningQuestion[]
 }
 
 export interface PlanningProgress {
@@ -108,8 +137,9 @@ export interface PlanningProgress {
   contributions: PlanningContribution[]
   totalTurns: number
   proposalToken?: string
-  clarificationQuestions?: string[]
+  clarificationQuestions?: PlanningQuestion[]
   currentAgent?: PlanningAgent
+  currentActivity?: string
   startedAt?: number
   error?: string
 }
@@ -192,11 +222,12 @@ export function buildPlanningPrompt(
     ...context.map(({ agent, notes, proposal, clarificationQuestions }) => [
       `${agent.harness} (${agent.model || 'harness default'}):\n${notes}`,
       ...(proposal ? [`Proposed contract fields: ${sanitizeMultilineOutput(JSON.stringify(proposal), 4_000)}`] : []),
-      ...(clarificationQuestions?.length ? [`Draft questions: ${clarificationQuestions.join(' | ')}`] : []),
+      ...(clarificationQuestions?.length ? [`Draft questions: ${JSON.stringify(clarificationQuestions)}`] : []),
       ''
     ].join('\n')),
     '',
-    'Return one JSON object with these fields: notes (Markdown), assessment ("agree", "changes_needed", or "not_applicable"), evidence (array of repository paths and symbols you checked), scope (array of single-line path patterns), edgeCases (array of single-line test scenarios), testCommand (string), and openQuestions (array of single-line blocking decisions).',
+    'Return one JSON object with notes (Markdown), assessment ("agree", "changes_needed", or "not_applicable"), evidence (repository paths and symbols you checked), scope (single-line path patterns), edgeCases (single-line test scenarios), testCommand (string), and openQuestions.',
+    'For openQuestions, return at most three decisions that require human input. For each, write the complete question in question and provide two or three distinct options. Each option needs a short label and an explanation of its practical tradeoff. Put the recommended option first and explain why it fits this repository and goal. The editor supplies a custom-answer field. Return [] when no decision is needed.',
     'Use "not_applicable" outside critique turns. Use empty strings or arrays for fields that do not apply.',
     final
       ? [
@@ -218,11 +249,45 @@ export const PLANNING_OUTPUT_SCHEMA = JSON.stringify({
     scope: { type: 'array', items: { type: 'string' } },
     edgeCases: { type: 'array', items: { type: 'string' } },
     testCommand: { type: 'string' },
-    openQuestions: { type: 'array', items: { type: 'string' } }
+    openQuestions: { type: 'array', maxItems: 3, items: {
+      type: 'object', additionalProperties: false, required: ['question', 'options'],
+      properties: {
+        question: { type: 'string' },
+        options: { type: 'array', minItems: 2, maxItems: 3, items: {
+          type: 'object', additionalProperties: false, required: ['label', 'explanation'],
+          properties: { label: { type: 'string' }, explanation: { type: 'string' } }
+        } }
+      }
+    } }
   },
   required: ['notes', 'assessment', 'evidence', 'scope', 'edgeCases', 'testCommand', 'openQuestions'],
   additionalProperties: false
 })
+
+function parsePlanningQuestions(raw: unknown): PlanningQuestion[] {
+  if (!Array.isArray(raw)) return []
+  const clean = (text: unknown) => typeof text === 'string' ? sanitizeUntrustedText(text.replace(/\s+/g, ' '), Infinity) : ''
+  const questions: PlanningQuestion[] = []
+  for (const entry of raw) {
+    if (typeof entry === 'string') {
+      const text = clean(entry)
+      if (text) questions.push(text)
+      continue
+    }
+    const question = clean(entry?.question)
+    if (!question || !Array.isArray(entry.options) || entry.options.length < 2 || entry.options.length > 3) {
+      throw new Error('The planner returned an incomplete question. Resume planning to retry this turn.')
+    }
+    const options = entry.options.map((option: { label?: unknown; explanation?: unknown } | null) => {
+      const label = clean(option?.label)
+      const explanation = clean(option?.explanation)
+      if (!label || !explanation) throw new Error('A planning choice is incomplete. Resume planning to retry this turn.')
+      return { label, explanation }
+    })
+    questions.push({ question, options })
+  }
+  return questions
+}
 
 export function parsePlanningOutput(stdout: string): PlanningOutput | null {
   const items = (value: unknown) => Array.isArray(value)
@@ -236,11 +301,9 @@ export function parsePlanningOutput(stdout: string): PlanningOutput | null {
     if (typeof value === 'string') {
       const trimmed = value.trim()
       const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)```$/i)
-      try {
-        return decode(JSON.parse(fenced?.[1] ?? trimmed), depth + 1)
-      } catch {
-        return null
-      }
+      let parsed: unknown
+      try { parsed = JSON.parse(fenced?.[1] ?? trimmed) } catch { return null }
+      return decode(parsed, depth + 1)
     }
     if (!value || typeof value !== 'object') return null
     const obj = value as Record<string, unknown>
@@ -251,7 +314,7 @@ export function parsePlanningOutput(stdout: string): PlanningOutput | null {
       const evidence = items(obj.evidence).slice(0, 8).map((entry) => entry.slice(0, 240))
       const structured = Array.isArray(obj.scope) && Array.isArray(obj.edgeCases) &&
         typeof obj.testCommand === 'string' && Array.isArray(obj.openQuestions)
-      const openQuestions = items(obj.openQuestions)
+      const openQuestions = parsePlanningQuestions(obj.openQuestions)
       const testCommand = typeof obj.testCommand === 'string' && !/[\r\n]/.test(obj.testCommand)
         ? sanitizeUntrustedText(obj.testCommand, 201) : ''
       return {

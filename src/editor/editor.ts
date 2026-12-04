@@ -11,9 +11,11 @@ import {
   readReplanFindings,
   planningBrief,
   planningConfigFields,
+  questionText,
   type PlanningAgent,
   type PlanningAgentConfig,
   type PlanningProgress,
+  type PlanningQuestion,
   type PlanningSlot,
   type ProposedField
 } from '../planning'
@@ -82,6 +84,13 @@ const state: EditorViewState = {
 let editorTarget: EditorContractTarget | null = null
 let backgroundAction: EditorContractTarget | null = null
 let planningFeedback = ''
+interface QuestionDraft {
+  key: string
+  index: number
+  answers: { choice: number | 'custom' | null; custom: string }[]
+  error?: string
+}
+let questionDraft: QuestionDraft | null = null
 let docSession: EditorSession<string> | null = null
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -168,6 +177,8 @@ async function runWorkerAction(
   extraPayload: Record<string, unknown> = {}
 ): Promise<void> {
   if (!state.contract || state.runningAction) return
+  const submittedQuestions = extraPayload.answers ? questionDraft : null
+  if (submittedQuestions) delete submittedQuestions.error
   state.runningAction = true
   state.startingOperation = ACTION_OPERATIONS[method]
     ?? (extraPayload.decision === 'replanWithFindings' ? 'replan' : undefined)
@@ -204,6 +215,7 @@ async function runWorkerAction(
       state.statusMessage = res.message
       if (method === 'relay.runPlanning') {
         planningFeedback = ''
+        questionDraft = null
       }
     } else {
       state.errorMessage = res.message
@@ -211,6 +223,7 @@ async function runWorkerAction(
   } catch (err) {
     state.errorMessage = err instanceof Error ? err.message : String(err)
   } finally {
+    if (submittedQuestions && state.errorMessage) submittedQuestions.error = state.errorMessage
     state.runningAction = false
     state.startingOperation = undefined
     render()
@@ -443,6 +456,76 @@ function planningFeedbackControls(label: string, placeholder: string, disabled: 
   return [feedback, el('div', { class: 'relay-actions' }, submit)]
 }
 
+function planningQuestions(
+  contract: RelayContract, progress: PlanningProgress, questions: PlanningQuestion[], disabled: boolean
+): HTMLElement {
+  const key = JSON.stringify([editorTarget, contract.id, progress.brief, progress.status, progress.proposalToken, questions])
+  if (questionDraft?.key !== key) {
+    questionDraft = {
+      key, index: 0,
+      answers: questions.map((question) => ({ choice: typeof question === 'string' ? 'custom' : null, custom: '' }))
+    }
+  }
+  const draft = questionDraft
+  const answerAt = (index: number): string => {
+    const { choice, custom } = draft.answers[index]!
+    const question = questions[index]!
+    if (choice === 'custom') return custom.trim()
+    if (choice === null || typeof question === 'string') return ''
+    const option = question.options[choice]!
+    return `${option.label} — ${option.explanation}`
+  }
+  const container = el('div', { class: 'relay-questions' })
+
+  function showQuestion(focus = false) {
+    const index = draft.index
+    const question = questions[index]!
+    const answer = draft.answers[index]!
+    const title = el('legend', { id: 'relay-planning-questions', tabindex: '-1' },
+      el('span', { class: 'relay-question-count' }, `Question ${index + 1} of ${questions.length}`),
+      el('strong', {}, questionText(question)))
+    const choices = el('fieldset', { class: 'relay-question-choices', disabled }, title)
+    const custom = el('textarea', { class: 'relay-textarea', 'aria-label': 'Your answer', placeholder: 'Write your answer…' })
+    custom.value = answer.custom
+    custom.hidden = answer.choice !== 'custom'
+    const last = index === questions.length - 1
+    const next = el('button', { type: 'button', class: 'relay-btn primary', disabled: disabled || !answerAt(index) },
+      last ? (progress.status === 'ready' ? 'Refine Plan' : 'Continue Planning') : 'Next')
+    const back = workflowButton('Back', () => { draft.index--; showQuestion(true) }, '', disabled || index === 0)
+    const update = () => { next.disabled = disabled || !answerAt(index) }
+    if (typeof question !== 'string') {
+      const addChoice = (value: number | 'custom', label: string, explanation?: string) => {
+        const radio = el('input', { type: 'radio', name: 'planning-answer', checked: answer.choice === value })
+        radio.onchange = () => {
+          answer.choice = value
+          custom.hidden = value !== 'custom'
+          update()
+        }
+        choices.append(el('label', { class: 'relay-answer-choice' }, radio,
+          el('span', {}, el('strong', {}, label),
+            value === 0 ? el('span', { class: 'relay-recommended' }, 'Recommended') : null,
+            explanation ? el('span', { class: 'relay-answer-explanation' }, explanation) : null)))
+      }
+      question.options.forEach((option, position) => addChoice(position, option.label, option.explanation))
+      addChoice('custom', 'Write my own answer')
+    } else if (question.length === 400) {
+      choices.append(el('div', { class: 'relay-meta' }, 'An earlier Dorca version may have shortened this saved question.'))
+    }
+    custom.oninput = () => { answer.custom = custom.value; update() }
+    next.onclick = () => {
+      if (!last) { draft.index++; showQuestion(true); return }
+      const answers = questions.map((q, i) => ({ question: questionText(q), answer: answerAt(i) }))
+      void runWorkerAction('relay.runPlanning', { answers, proposalToken: progress.proposalToken })
+    }
+    choices.append(custom)
+    container.replaceChildren(choices, el('div', { class: 'relay-actions' }, back, next))
+    if (draft.error) container.append(el('div', { class: 'relay-banner error', role: 'alert' }, draft.error))
+    if (focus) revealWorkflowField('relay-planning-questions')
+  }
+  showQuestion()
+  return container
+}
+
 function buildPlanningCard(
   contract: RelayContract,
   progress: PlanningProgress | undefined,
@@ -518,7 +601,7 @@ function buildPlanningCard(
         const validation = validateContractForImplement(applyPlanningProposal(contract, proposal, [...proposedFields]))
         approve.disabled = disabled || proposal.openQuestions.length > 0 || !validation.ok
         approvalHint.textContent = proposal.openQuestions.length
-          ? 'Answer these questions in the feedback box and refine the plan to continue.'
+          ? 'Answer the planning questions to refine the plan before approval.'
           : validation.errors.join(' ')
       }
       const addField = (field: ProposedField, label: string, items: string[]) => {
@@ -541,11 +624,7 @@ function buildPlanningCard(
       } else if (proposal.testCommand) {
         card.append(el('div', { class: 'relay-banner warning' }, 'The suggested verification command is unsupported. Keep the current command or refine the plan.'))
       }
-      if (proposal.openQuestions.length) {
-        card.append(el('div', { class: 'relay-banner warning' },
-          el('strong', {}, 'Questions before approval'),
-          el('ul', { class: 'relay-log' }, ...proposal.openQuestions.map((question) => el('li', {}, question)))))
-      }
+      if (proposal.openQuestions.length) card.append(planningQuestions(contract, progress, proposal.openQuestions, disabled))
       updateApproval()
       card.append(approvalHint)
     }
@@ -553,14 +632,13 @@ function buildPlanningCard(
       ...(progress?.proposalToken ? { proposalToken: progress.proposalToken } : {}),
       proposedFields: [...proposedFields]
     })
-    card.append(el('div', { class: 'relay-actions' }, approve),
-      ...planningFeedbackControls('Refine Plan', 'What should the agents revise or verify?', disabled))
+    card.append(el('div', { class: 'relay-actions' }, approve))
+    if (!proposal?.openQuestions.length) {
+      card.append(...planningFeedbackControls('Refine Plan', 'What should the agents revise or verify?', disabled))
+    }
   } else if (status === 'clarification') {
     const questions = progress?.clarificationQuestions ?? []
-    card.append(el('div', { class: 'relay-banner warning' },
-      el('strong', {}, 'Questions about the brief'),
-      el('ul', { class: 'relay-log' }, ...questions.map((question) => el('li', {}, question)))),
-    ...planningFeedbackControls('Continue Planning', 'Answer the draft questions to continue.', disabled))
+    if (questions.length) card.append(planningQuestions(contract, progress, questions, disabled))
   } else if (!complete && status !== 'running') {
     const disable = el('button', { class: 'relay-btn', disabled }, 'Turn Off Planning')
     disable.onclick = () => commitContractEdit((current) => {
@@ -572,11 +650,11 @@ function buildPlanningCard(
   }
 
   if (progress?.contributions.length) {
-    card.append(el('details', {},
-      el('summary', {}, `Agent contributions (${progress.contributions.length})`),
-      ...progress.contributions.map(({ agent, notes, elapsedMs }, index) =>
+    card.append(el('details', { id: 'relay-plan-contributions' },
+      el('summary', { id: 'relay-plan-history' }, `Agent contributions (${progress.contributions.length})`),
+      ...progress.contributions.map(({ agent, activity, notes, elapsedMs }, index) =>
         el('details', { class: 'relay-plan-turn' },
-          el('summary', {}, `Turn ${index + 1} · ${planningAgentLabel(agent)} · ${Math.ceil(elapsedMs / 1000)}s`),
+          el('summary', {}, [`Turn ${index + 1}`, activity, planningAgentLabel(agent), `${Math.ceil(elapsedMs / 1000)}s`].filter(Boolean).join(' · ')),
           el('pre', { class: 'relay-plan-text' }, notes)))))
   }
   return card
@@ -820,7 +898,7 @@ function render(workflowOnly = false): void {
       if (!contract.edgeCases.length) document.getElementById('relay-add-edge-case')?.click()
       revealWorkflowField('relay-edge-case-0')
     },
-    plan: () => revealWorkflowField(progress?.status === 'clarification' ? 'relay-planning-feedback' : 'relay-planning'),
+    plan: () => revealWorkflowField(document.getElementById('relay-planning-questions') ? 'relay-planning-questions' : 'relay-planning'),
     verification: () => revealWorkflowField('relay-verification'),
     runPlanning: () => void runWorkerAction('relay.runPlanning'),
     runImplement: () => void runWorkerAction('relay.runImplement'),
@@ -1224,6 +1302,15 @@ function render(workflowOnly = false): void {
       'div',
       { class: 'relay-card' },
       el('strong', {}, 'Handoff Log'),
+      contract.phase === 'plan' && contract.planning && !planningApproved
+        ? el('div', { class: 'relay-meta' }, 'Plan approval is recorded here. Each completed planning turn appears under Agent contributions.') : null,
+      contract.phase === 'plan' && progress?.contributions.length
+        ? el('div', { class: 'relay-actions' }, workflowButton(
+          `View ${progress.contributions.length} completed planning ${progress.contributions.length === 1 ? 'turn' : 'turns'}`, () => {
+            const details = document.querySelector<HTMLDetailsElement>('#relay-plan-contributions')
+            if (details) details.open = true
+            revealWorkflowField('relay-plan-history')
+          })) : null,
       el(
         'ul',
         { class: 'relay-log' },

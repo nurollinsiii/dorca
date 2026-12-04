@@ -99,6 +99,10 @@ test('the progress bar advances through planning and review and only reports act
     operation: { kind: 'verify', state: 'failed' } }).title, 'Verification failed')
   const planRun = getWorkflowView(brief, { ...context, operation: { kind: 'plan', state: 'running' } })
   assert.equal(planRun.tone, 'working')
+  const turn = getWorkflowView(brief, { ...context, planning: { ...proposal, status: 'running', totalTurns: 8,
+    currentAgent: DEFAULT_PLANNING.critic, currentActivity: 'Checking the draft against the repository', startedAt: Date.now() } })
+  assert.equal(turn.title, 'Checking the draft against the repository')
+  assert.match(turn.detail!, /Turn 1 of 8.*gemini.*Started /)
   const stopped = getWorkflowView(brief, { ...context, operation: { kind: 'plan', state: 'stopped' },
     planning: { ...proposal, status: 'paused' } })
   assert.equal(stopped.tone, 'stopped')
