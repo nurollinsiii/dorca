@@ -29,15 +29,15 @@ For interactive turns, **Open agent tab** takes you to the running agent. **Stop
 
 ## 2. Plan and approve
 
-Sequential Planning is on by default for new contracts. The planners inspect the repository, pass their findings to later turns, and produce a proposed implementation plan for you to approve.
+New contracts use **Small feature · 1 turn** unless you saved other planning defaults. One drafter inspects the relevant code and proposes a deliverable and acceptance checks. It can list optional work as follow-ups. You approve the plan, and the separate reviewer checks the implementation after the code is written.
 
 | Planning slot | Built-in preset |
 | --- | --- |
-| **Draft and revise** | Claude Code, `fable`, Extra high |
+| **Draft and revise** | Claude Code, `fable`, Medium |
 | **Corroborate and critique** | Antigravity, `gemini-4-neon-high`, High |
 | **Challenge and synthesize** | Codex, `gpt-6.2-astra`, Max |
 
-Under **Planning agents**, uncheck either of the last two slots to skip it and keep its settings for later. With all three slots enabled, the usual run takes three turns, with a fourth if the critic flags gaps or needs more evidence. **Deep planning with all three agents** runs the full eight-turn exchange. With fewer slots, Dorca adapts the sequence to the enabled agents. **Save Planning Defaults** saves the agents, enabled slots, and depth for future contracts.
+Before running a plan, choose **Team planning** for three turns with an additional revision if the critic flags gaps, or **Deep planning** for eight turns. **Planning agents** lets you choose the harness, model and effort for each slot, or enable individual slots for a custom sequence. Switching presets keeps your model choices. **Save Planning Defaults** applies your selection to future contracts.
 
 1. Click **Run Planning** in the progress bar. If the drafter asks for clarification, click **Answer questions**. The editor shows one question at a time. Choose a suggested answer or write your own. The planner marks its recommendation and explains each choice. Use **Next** and **Back** to review your answers, then **Continue Planning** to send them together. Questions from older runs accept written answers. While planning runs, the green bar shows the assigned task, turn, model, and start time. Open **Agent contributions** to read each completed turn. The **Handoff Log** links to those turns and records plan approval. If a turn fails, click **Resume Planning** to retry it.
 2. Click **Review proposed plan** in the bar. Read the plan and review any suggested scope, edge cases, and test command. Select the fields you want to apply. If the proposal still has blocking questions, click **Review questions**, answer each one, then click **Refine Plan**.
@@ -78,11 +78,15 @@ After a completed OpenRouter turn, check **Handoff Log** for any token counts an
 
 ## Set up verification
 
-Open **Verification & Review → Workspace verification approval** in the Dorca sidebar after saving the contract’s test command. The approval applies to that command in the selected workspace. Review the command again if it changes.
+Set **Full suite** in the contract’s **Verification** card to the command you use to sign off a change. For a faster fix cycle, enter a narrower command under **Focused tests for fixes**, such as `pytest tests/test_usage.py`. For a pytest suite, Dorca can suggest a command from a scoped test file or module prefix. Select the suggestion to use it. Save the contract, then approve the exact commands for this workspace under **Verification & Review → Workspace verification approval** in the sidebar. You can also approve Docker commands in the contract editor.
+
+The first review runs the full suite. After a fix, review uses the approved focused command if you supplied one. The fixer receives the previous verification output, including available failing test IDs and traceback details. Use **Run full suite** after a focused pass. Acceptance requires a passing full result for this contract and its current full-suite command.
 
 ### Docker verification
 
 Docker is the default. Review collects Git evidence in one container, then runs tests in a separate container. Use Docker Desktop in Linux container mode on Windows.
+
+If a full Docker run reports individual failing tests, Dorca compares those test IDs against a clean Git baseline using the same approved command and local image. It uses the merge base with `origin/HEAD` when the branch has diverged. Otherwise it uses `HEAD` for uncommitted changes or the first parent for a clean checkout. The baseline runs from a temporary read-only checkout. Dorca caches conclusive base results for the same commit, command, image, and timeout. An incomplete baseline leaves unmatched IDs unclassified. A test failing on both revisions still appears in the full result.
 
 1. Prepare a local image with Git, your runtime, test runner, and dependencies already installed. Use an image you trust and can run offline as an unprivileged user. Direct any build output or caches the tests need to write to `/tmp`.
 2. Get the full image ID from your local Docker engine. Replace `my-project-tests:local` with your image’s tag.
@@ -122,7 +126,7 @@ Dorca uses host Python for workspace file operations. It looks for `/usr/bin/pyt
 
 ## 5. Fix, replan, or accept
 
-- **Convert & Fix** is for a concrete counterexample that fits the plan. Dorca adds an unchecked regression edge case and starts a Fix with the current Implementer. Re-run Review after the fix. The contract’s limit is zero, one, or two Fix rounds.
+- **Fix blocking findings** sends every open reviewer finding to the current Implementer in one turn. Each finding has an ID, evidence, and a regression test target. The next review must supply verification evidence for each ID it closes. A second fix asks the implementer to revisit the underlying rule and its boundaries. Older single-counterexample contracts still show **Convert Counterexample & Fix**. Re-run Review after the fix. The contract’s limit is zero, one, or two Fix rounds.
 - **Replan with Findings** is for a plan mismatch, new scope, or a decision you want the planning agents to revisit. After an approved plan has reached implementation, this action returns the contract to planning and captures the previous plan, review verdict and counterexample, matching saved test output, and available Git evidence. Expand **Findings from the previous implementation** to inspect it. Run planning again, approve the revised plan, and then implement it.
 - **Replan** returns a contract to planning so you can revise its brief. **Stop run** stops an active Dorca operation, including background planning, tests, and headless turns.
 - **Accept** closes the contract at the Human Gate. Check the verdict and test result before accepting, especially if the Fix limit has been reached. Dorca removes the temporary handoff and prepares a **Commit Handoff** message you can copy into your own commit.

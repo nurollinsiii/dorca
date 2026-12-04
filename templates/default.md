@@ -20,13 +20,15 @@ reviewer:
 planning:
   drafterHarness: claude
   drafterModel: fable
-  drafterEffort: xhigh
+  drafterEffort: medium
   criticHarness: antigravity
   criticModel: gemini-4-neon-high
   criticEffort: high
+  criticEnabled: false
   synthesizerHarness: codex
   synthesizerModel: gpt-6.2-astra
   synthesizerEffort: max
+  synthesizerEnabled: false
 ---
 
 # New Relay Task

@@ -40,6 +40,10 @@ export interface TestRunResult {
   exitCode: number | null
   passed: boolean
   outputExcerpt: string
+  kind?: 'focused' | 'full'
+  superseded?: boolean
+  failedTestIds?: string[]
+  failureListComplete?: boolean
   contractId?: string
   relativePath?: string
 }
@@ -47,6 +51,7 @@ export interface TestRunResult {
 export interface VerificationApproval {
   mode: 'docker' | 'local'
   command: string
+  focusedCommand?: string
   source: 'workspace' | 'settings'
 }
 
@@ -56,6 +61,7 @@ export interface RelayApproveVerificationInput {
   relativePath: string
   relayId: string
   command: string
+  focusedCommand?: string
   mode: VerificationApproval['mode']
 }
 
@@ -138,6 +144,7 @@ export interface RelayUpdateContractConfigInput extends RelayContractActionInput
   autoReview?: boolean
   maxFixRounds?: MaxFixRounds
   testCommand?: string
+  focusedTestCommand?: string
 }
 
 export interface RelayCommandResult {

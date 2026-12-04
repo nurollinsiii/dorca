@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "dorca",
   "name": "Dorca",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "author": {
     "name": "nurollinsiii",
     "url": "https://github.com/nurollinsiii"
@@ -105,7 +105,7 @@
       {
         "key": "defaultSequentialPlanning",
         "title": "Sequential Planning for new contracts",
-        "description": "Start new Relay contracts with the three-agent planning workflow. Save your preferred agents from the contract editor.",
+        "description": "Start new Relay contracts with one read-only planning turn or your saved planning preset.",
         "type": "boolean",
         "default": true
       },

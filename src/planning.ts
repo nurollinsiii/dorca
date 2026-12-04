@@ -21,11 +21,31 @@ export function readReplanFindings(contract: RelayContract): string | undefined 
     .split('\n').map((line) => line.replace(/^> ?/, '')).join('\n')
 }
 
-export const DEFAULT_PLANNING: PlanningConfig = {
+// Missing fields in an existing contract use the original agent settings.
+const AGENT_DEFAULTS: PlanningConfig = {
   drafter: { harness: 'claude', model: 'fable', effort: 'xhigh' },
   critic: { harness: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' },
   synthesizer: { harness: 'codex', model: 'gpt-6.2-astra', effort: 'max' }
 }
+
+export type PlanningPreset = 'small' | 'team' | 'deep'
+
+export function applyPlanningPreset(config: PlanningConfig, preset: PlanningPreset): PlanningConfig {
+  const critic = { ...config.critic }
+  const synthesizer = { ...config.synthesizer }
+  if (preset === 'small') {
+    critic.disabled = true
+    synthesizer.disabled = true
+  } else {
+    delete critic.disabled
+    delete synthesizer.disabled
+  }
+  return { drafter: config.drafter, critic, synthesizer, ...(preset === 'deep' ? { depth: 'deep' } : {}) }
+}
+
+export const DEFAULT_PLANNING = applyPlanningPreset({
+  ...AGENT_DEFAULTS, drafter: { ...AGENT_DEFAULTS.drafter, effort: 'medium' }
+}, 'small')
 
 type PlanningStep = { slot: PlanningSlot; activity: string; task: string }
 
@@ -76,7 +96,10 @@ export function getPlanningSteps(config: PlanningConfig, refinement = false, ski
       activity: 'Verifying the draft and preparing the final plan', task: `Independently verify the draft against the repository. Resolve discrepancies and surface remaining tradeoffs. ${FINAL_PLAN_TASK}`
     }]
   }
-  return [{ slot: 'drafter', activity: 'Preparing the plan for approval', task: `${draft.task} ${FINAL_PLAN_TASK}` }]
+  return [{
+    slot: 'drafter', activity: 'Preparing the plan for approval',
+    task: `${draft.task} ${FINAL_PLAN_TASK} Plan one independently verifiable deliverable that meets the requested scope. List optional additions as deferred follow-ups outside the proposed scope and acceptance checks. If a smaller first delivery would defer an explicit requirement, ask the human to choose before changing scope.`
+  }]
 }
 
 /** Older saved checkpoints and planner replies contain plain question strings. */
@@ -146,7 +169,7 @@ export interface PlanningProgress {
 
 export function parsePlanningConfig(raw: Record<string, unknown>): PlanningConfig {
   const agents = Object.fromEntries(PLANNING_SLOTS.map((slot) => {
-    const fallback = DEFAULT_PLANNING[slot]
+    const fallback = AGENT_DEFAULTS[slot]
     const candidate = raw[`${slot}Harness`] as PlanningHarness
     const harness = PLANNING_HARNESSES.includes(candidate) ? candidate : fallback.harness
     const value = raw[`${slot}Model`]
@@ -234,7 +257,7 @@ export function buildPlanningPrompt(
           'In this final turn, organize notes under Current behavior, Smallest safe change, and Verification.',
           'Under Current behavior, trace how the feature works today, including what callers rely on and which tests cover it.',
           'Under Smallest safe change, name the code to reuse, the changes in order, and why the approach is sufficient. Explain tradeoffs only when they affect the decision.',
-          'Under Verification, specify how to demonstrate the goal, cover edge cases, and protect existing behavior. Propose complete scope, edge cases and one command supported by the repo. Include only decisions that block approval.'
+          'Under Verification, name focused checks for the changed behavior, including edge cases. Set testCommand to the repository’s full verification command for acceptance. Keep the current full command when it applies. Propose the complete scope and include only decisions that block approval.'
         ].join('\n')
       : 'In this intermediate turn, keep scope, edgeCases and testCommand empty. Put up to three blocking decisions only the human can make in openQuestions. When there is a real choice, give the options and explain which you recommend. Verify the repository before asking.'
   ].join('\n')

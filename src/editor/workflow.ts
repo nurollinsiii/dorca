@@ -14,7 +14,7 @@ export const WORKFLOW_STEPS = [
 
 export type WorkflowStep = typeof WORKFLOW_STEPS[number][0]
 export type WorkflowAction = 'goal' | 'edgeCases' | 'runPlanning' | 'plan' | 'runImplement' | 'runReview' |
-  'verification' | 'fix' | 'replan' | 'capture' | 'openSession' | 'accept' | 'refresh'
+  'fullTests' | 'verification' | 'fix' | 'replan' | 'capture' | 'openSession' | 'accept' | 'refresh'
 
 export interface EditorContractTarget {
   workspaceId: string
@@ -46,6 +46,7 @@ interface WorkflowContext {
   needsSavedTarget?: boolean
   readOnly?: boolean
   verificationReady?: boolean
+  fullSuitePassed?: boolean
   error?: string | null
 }
 
@@ -155,7 +156,7 @@ export function getWorkflowView(contract: RelayContract, context: WorkflowContex
   if (phase !== 'fix' && contract.review.verdict === 'FAIL' && (phase === 'review' || phase === 'gate')) {
     return { step: canFix ? 'fix' : phase, tone: 'stopped', title: 'Review failed',
       detail: context.error ?? (contract.review.summary || 'Inspect the review findings before continuing.'),
-      action: canFix ? ['fix', 'Convert Counterexample & Fix'] : replanAction }
+      action: canFix ? ['fix', contract.review.findings ? 'Fix blocking findings' : 'Convert Counterexample & Fix'] : replanAction }
   }
   if (phase === 'review' && session?.role === 'review' && session.mode === 'interactive' && session.terminalId) {
     return { step: 'review', tone: context.error ? 'stopped' : 'attention', title: 'Capture the review verdict',
@@ -165,6 +166,8 @@ export function getWorkflowView(contract: RelayContract, context: WorkflowContex
     return { step: 'review', tone: 'stopped', title: 'Verification failed', detail: 'Check the test result before continuing.', action: ['verification', 'Check verification'] }
   }
   if (phase === 'gate' || (phase === 'review' && contract.review.verdict === 'PASS' && !context.requiresPlanning)) {
+    if (context.fullSuitePassed === false) return { step: 'gate', tone: 'attention', title: 'Run the full suite before acceptance',
+      detail: 'Review is complete. Verify the full contract command to open the human gate.', action: ['fullTests', 'Run full suite'] }
     return { step: 'gate', tone: context.error ? 'stopped' : 'attention', title: 'Ready for your decision',
       detail: context.error ?? 'Read the verdict and verification result before accepting.', action: ['accept', 'Accept'] }
   }
