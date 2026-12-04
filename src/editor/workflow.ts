@@ -94,6 +94,11 @@ export function getWorkflowView(contract: RelayContract, context: WorkflowContex
     const [runningStep, title] = RUNNING[session.role]
     return { step: runningStep, tone: 'working', title, action: ['openSession', 'Open agent tab'] }
   }
+  if (sessionIsActive && session.awaitingHandoff) {
+    return { step, tone: 'attention', title: 'Waiting for the writer’s handoff',
+      detail: 'The writer must finish its edits and record the handoff from its turn instructions before review.',
+      action: ['openSession', 'Open agent tab'] }
+  }
   if (sessionIsActive && (session.state === 'waiting' || session.state === 'blocked')) {
     return { step, tone: 'attention', title: 'Agent needs your input', detail: 'Continue in the Orca agent tab.', action: ['openSession', 'Open agent tab'] }
   }
