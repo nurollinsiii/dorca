@@ -514,7 +514,10 @@ function planningQuestions(
     next.onclick = () => {
       if (!last) { draft.index++; showQuestion(true); return }
       const answers = questions.map((q, i) => ({ question: questionText(q), answer: answerAt(i) }))
-      void runWorkerAction('relay.runPlanning', { answers, proposalToken: progress.proposalToken })
+      void runWorkerAction('relay.runPlanning', {
+        answers,
+        ...(progress.proposalToken ? { proposalToken: progress.proposalToken } : {})
+      })
     }
     choices.append(custom)
     container.replaceChildren(choices, el('div', { class: 'relay-actions' }, back, next))
