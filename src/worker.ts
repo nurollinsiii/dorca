@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, lstatSync, realpathSync } from 'node:fs'
 import { getOpenRouterModels, getOpenRouterUsage, runOpenRouterTurn, type OpenRouterTurnUsage } from './openrouter'
 import { workspaceFile } from './workspace-files'
+import { resolveWslAgy } from './wsl-agy'
 import {
   GIT_EVIDENCE_DIFF_FLAGS, GIT_EVIDENCE_NOISE_PATHS, GIT_EVIDENCE_STATUS_FLAGS,
   runIsolatedTests, runIsolatedCommand, type TestPolicy
@@ -19,7 +20,7 @@ import {
   detectInstalledHarnesses,
   discoverModelsForHarness,
   parseReviewVerdictOutput,
-  type HarnessInfo,
+  type ResolvedExecutable,
   type ModelOption,
   type RelayTurnRole
 } from './harnesses'
@@ -659,8 +660,8 @@ function statusBarForState(
 }
 
 export default async function activate(orca: OrcaWorkerApi) {
-  let cachedHarnesses: HarnessInfo[] = detectInstalledHarnesses()
   const modelsCache: Partial<Record<HarnessId, ModelOption[]>> = {}
+  const wslModels = new Map<string, Promise<ModelOption[]>>()
   const refreshingModels = new Set<HarnessId>()
   let activeSession: ActiveSessionInfo | null = null
   let activeSessionContract: TurnContract | null = null
@@ -859,7 +860,18 @@ export default async function activate(orca: OrcaWorkerApi) {
       })
   }
 
-  async function ensureModelsLoaded(harness: HarnessId, force = false): Promise<ModelOption[]> {
+  async function ensureModelsLoaded(harness: HarnessId, agy?: ResolvedExecutable, force = false, signal?: AbortSignal): Promise<ModelOption[]> {
+    if (harness === 'antigravity' && agy) {
+      const cached = wslModels.get(agy.rawPath)
+      if (cached && !force) return cached
+      const pending = discoverModelsForHarness(harness, signal, undefined, agy)
+      wslModels.set(agy.rawPath, pending)
+      try {
+        return await pending
+      } finally {
+        if (signal?.aborted && wslModels.get(agy.rawPath) === pending) wslModels.delete(agy.rawPath)
+      }
+    }
     if (harness === 'openrouter') return []
     // Use the local Codex catalog and the bundled Claude list without older persisted suggestions.
     if (harness === 'codex' || harness === 'claude') {
@@ -918,8 +930,8 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
 
   async function buildState(selectRelativePath?: string, selectRelayId?: string): Promise<RelayPluginState> {
-    cachedHarnesses = detectInstalledHarnesses()
     const ws = await resolveFocusedWorkspace()
+    const agy = await resolveWslAgy(ws.workspacePath)
     const scanned = ws.workspacePath ? scanWorkspaceRelayFiles(ws.workspacePath) : []
 
     const activeByWs = await getStorageMap<string>(STORAGE_ACTIVE_CONTRACT_BY_WS)
@@ -949,10 +961,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     const contracts = scanned.map(({ relativePath, contract }) => summarizeContract(relativePath, contract))
 
     // Ensure Antigravity + active harness models are loaded
-    await ensureModelsLoaded('antigravity')
+    const agyModels = await ensureModelsLoaded('antigravity', agy)
     if (activeEntry) {
-      await ensureModelsLoaded(activeEntry.contract.implementer.harness)
-      await ensureModelsLoaded(activeEntry.contract.reviewer.harness)
+      await ensureModelsLoaded(activeEntry.contract.implementer.harness, agy)
+      await ensureModelsLoaded(activeEntry.contract.reviewer.harness, agy)
     }
 
     const fixAttempt = !busy && activeEntry && ws.workspaceId
@@ -991,8 +1003,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       contracts,
       activeRelativePath: activeRel,
       activeContract: activeEntry?.contract ?? null,
-      harnesses: cachedHarnesses,
-      modelsByHarness: { ...modelsCache },
+      harnesses: detectInstalledHarnesses(undefined, agy),
+      modelsByHarness: { ...modelsCache, antigravity: agyModels },
       activeSession: sessionMatches ? activeSession : null,
       ...(currentOperation ? { operation: currentOperation } : {}),
       ...(sessionMatches && activeSession?.mode === 'interactive' && activeSession.terminalId && orca.host.has('terminal.close')
@@ -1272,7 +1284,8 @@ export default async function activate(orca: OrcaWorkerApi) {
         throwIfAborted(cancelable.signal)
 
         const invocation = buildHeadlessInvocation({
-          ...agent, role: 'plan', turnFileRelPath: turnFile, outputSchemaPath: schemaFile
+          ...agent, role: 'plan', turnFileRelPath: turnFile, outputSchemaPath: schemaFile,
+          agy: agent.harness === 'antigravity' ? await resolveWslAgy(target.workspacePath) : undefined
         })
         const context = `Planning turn ${index + 1} (${agent.harness}, ${agent.model || 'harness default'}, ${agent.effort})`
         if ('error' in invocation) throw new Error(`${context}: ${invocation.error}`)
@@ -1839,7 +1852,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       throwIfAborted(signal)
       return { stdout, stderr: '', exitCode: 0, ...(openRouterUsage ? { openRouterUsage } : {}) }
     }
-    const inv = buildHeadlessInvocation({ ...config, role, turnFileRelPath, customCommandTemplate })
+    const inv = buildHeadlessInvocation({ ...config, role, turnFileRelPath, customCommandTemplate,
+      agy: config.harness === 'antigravity' ? await resolveWslAgy(workspacePath) : undefined })
     if ('error' in inv) throw new Error(inv.error)
     return runCommandExecFile(inv.executable.command, inv.args, workspacePath, 180_000, signal)
   }
@@ -2491,8 +2505,8 @@ export default async function activate(orca: OrcaWorkerApi) {
         if (nextHarness === 'openrouter' && patch.model && !validateModelId(patch.model, nextHarness)) {
           throw new Error('Invalid OpenRouter model ID.')
         }
-        await ensureModelsLoaded(nextHarness)
-        const availableModelIds = (modelsCache[nextHarness] ?? []).map((m) => m.id)
+        const agy = nextHarness === 'antigravity' ? await resolveWslAgy(target.workspacePath) : undefined
+        const availableModelIds = (await ensureModelsLoaded(nextHarness, agy)).map((m) => m.id)
         const reconciled = reconcileModelAndEffort({
           harness: nextHarness,
           currentModel: patch.harness !== undefined && patch.model === undefined ? '' : current.model,
@@ -2532,17 +2546,6 @@ export default async function activate(orca: OrcaWorkerApi) {
         target.relativePath,
         updated
       )
-
-      if (!modelsCache[updated.implementer.harness]) {
-        modelsCache[updated.implementer.harness] = await discoverModelsForHarness(
-          updated.implementer.harness
-        )
-      }
-      if (!modelsCache[updated.reviewer.harness]) {
-        modelsCache[updated.reviewer.harness] = await discoverModelsForHarness(
-          updated.reviewer.harness
-        )
-      }
 
       lastNotice = 'Updated Relay agent/test configuration.'
       orca.panels.post('relay.contractUpdated', {
@@ -2697,6 +2700,11 @@ export default async function activate(orca: OrcaWorkerApi) {
     if (harness === 'openrouter') {
       const key = await orca.secrets.get(OPENROUTER_SECRET)
       return { harness, models: key ? await getOpenRouterModels(key, signal) : [] }
+    }
+    if (harness === 'antigravity') {
+      const ws = await resolveFocusedWorkspace()
+      const agy = await resolveWslAgy(ws.workspacePath)
+      if (agy) return { harness, models: await ensureModelsLoaded(harness, agy, true, signal) }
     }
     const models = await discoverModelsForHarness(harness, signal)
     modelsCache[harness] = models

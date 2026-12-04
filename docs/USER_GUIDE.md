@@ -137,6 +137,7 @@ Dorca uses host Python for workspace file operations. It looks for `/usr/bin/pyt
 | A CLI rejects the selected model or effort | Try **Harness default**, or choose a model and effort supported by your authenticated harness. Check the agent’s output for the exact error. |
 | Review stopped quickly or still shows **PENDING** | Read the Dorca error banner. Run **Run Tests** by itself to check verification, then retry Review. For an interactive reviewer, check the terminal and capture its verdict after it ends. |
 | Planning stopped on one turn | Read the error beneath the turn status, fix the harness or model issue, then use **Resume Planning**. |
+| Antigravity asks for Google sign-in during planning in a WSL worktree | Dorca v0.3.1 looks for `agy` in the worktree’s Linux distribution, including `~/.local/bin`. Model discovery and background turns use that installation when available. Run `agy usage` in the same distribution to check your sign-in, then click **Resume Planning**. |
 | OpenRouter model or usage is unavailable | Check that this Dorca installation has a saved key and that the key can access the selected model. Use **Refresh usage** or **Browse models** to check the provider response. |
 
 Use Orca’s source mode to edit the raw Markdown. The Dorca editor round-trips custom sections and line endings. For help, include your versions and sanitized errors in a [Dorca issue](https://github.com/nurollinsiii/dorca/issues/new/choose).
