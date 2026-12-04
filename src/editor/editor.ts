@@ -197,9 +197,8 @@ async function runWorkerAction(
     }
     const contract = state.contract
     if (!contract) return
-    const background = method === 'relay.runPlanning' || (method === 'relay.runReview'
-      ? contract.reviewMode === 'headless' || contract.reviewer.harness === 'openrouter'
-      : (method === 'relay.runImplement' || method === 'relay.convertCounterexampleAndFix') &&
+    const background = method === 'relay.runPlanning' || method === 'relay.runReview' || method === 'relay.runTests' ||
+      ((method === 'relay.runImplement' || method === 'relay.convertCounterexampleAndFix') &&
         (contract.implementMode === 'headless' || contract.implementer.harness === 'openrouter'))
     const res = await callWorker<RelayCommandResult>(method, method === 'relay.createContract' ? {} : {
       ...editorTarget,

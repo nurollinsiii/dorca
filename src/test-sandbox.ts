@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { parseTestCommandSpec } from './security'
+import { wslWorkspace } from './wsl-harness'
 import type { ExecCommandOutput } from './worker'
 
 const execute = promisify(execFile)
@@ -14,10 +15,25 @@ export interface TestPolicy {
   image: string
   command: string
   gitCommonDir?: string
+  testTimeoutMinutes?: number
   mode?: 'docker' | 'local'
 }
 
 type GitRequest = readonly string[] | { evidencePaths: readonly string[] }
+
+// A Linux Git client records both ends of a linked worktree in its own path namespace.
+// The backlink can be in the distro even when the main repository is on a Windows drive.
+export function resolveWorktreeGitPath(workspace: string, parent: string, reference: string): string {
+  if (process.platform !== 'win32' || !reference.startsWith('/') || reference.startsWith('//') || !wslWorkspace(workspace)) {
+    return path.resolve(parent, reference)
+  }
+  if (/[\\:\x00-\x1f]/.test(reference)) throw new Error('Invalid Linux path in worktree Git metadata.')
+  const linux = path.posix.normalize(reference)
+  const drive = /^\/mnt\/([a-z])(?:\/(.*))?$/i.exec(linux)
+  if (drive) return path.win32.join(drive[1].toUpperCase() + ':\\', drive[2] || '')
+  const unc = workspace.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/i, '\\\\')
+  return path.win32.join(path.win32.parse(unc).root, linux.slice(1))
+}
 
 export const GIT_EVIDENCE_STATUS_FLAGS = ['--short', '--no-renames', '--untracked-files=all', '--ignore-submodules=all']
 export const GIT_EVIDENCE_DIFF_FLAGS = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=all']
@@ -76,14 +92,14 @@ export function sandboxInvocation(workspace: string, proposed: string, policy: T
       throw new Error('For a linked worktree, approve the main repository Git directory in plugin settings.')
     }
     const entry = readFileSync(path.join(source, '.git'), 'utf8').trim()
-    const admin = path.resolve(source, entry.replace(/^gitdir: /, ''))
+    const admin = resolveWorktreeGitPath(source, source, entry.replace(/^gitdir: /, ''))
     const id = path.basename(admin)
     if (!entry.startsWith('gitdir: ') || !/^[a-zA-Z0-9._-]+$/.test(id) || id === '.' || id === '..' ||
         path.relative(path.join(common, 'worktrees', id), realpathSync.native(admin)) !== '') {
       throw new Error('The worktree Git directory is outside the approved repository metadata.')
     }
     const backref = readFileSync(path.join(admin, 'gitdir'), 'utf8').trim()
-    if (path.relative(path.join(source, '.git'), path.resolve(admin, backref)) !== '') {
+    if (path.relative(path.join(source, '.git'), resolveWorktreeGitPath(source, admin, backref)) !== '') {
       throw new Error('The approved Git metadata does not identify this worktree.')
     }
     extraMount.push('--mount', 'type=bind,source=' + common + ',target=/relay-git,readonly,bind-recursive=disabled')
@@ -121,7 +137,9 @@ export async function runIsolatedCommand(workspace: string, proposed: string, po
     env: { SystemRoot: process.env.SystemRoot, PATH: path.dirname(docker) }
   }
   try {
-    const result = await execute(docker, [...prefix, ...args], { ...options, timeout: 120_000, signal })
+    const minutes = gitArgs ? 2 : policy.testTimeoutMinutes ?? 2
+    const timeout = [2, 5, 15, 30].includes(minutes) ? minutes * 60_000 : 120_000
+    const result = await execute(docker, [...prefix, ...args], { ...options, timeout, signal })
     return { exitCode: 0, stdout: result.stdout, stderr: result.stderr }
   } catch (err) {
     const error = err as Error & { code?: number | string; stdout?: string; stderr?: string; killed?: boolean }

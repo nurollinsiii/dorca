@@ -1579,6 +1579,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     return {
       docker: String(settings.testDockerExecutable ?? ''),
       image: String(settings.testImageId ?? ''),
+      testTimeoutMinutes: Number(settings.testTimeoutMinutes ?? 2),
       command: approval.command,
       mode: approval.mode,
       gitCommonDir: String(settings.approvedGitCommonDir ?? '')
@@ -1824,7 +1825,8 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   async function handleRunTests(
     input?: RelayContractActionInput,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    started?: (state: RelayPluginState) => void
   ): Promise<RelayCommandResult> {
     if (activeActionAbort) return actionInProgress()
     busy = true
@@ -1833,7 +1835,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     try {
       const target = await resolveTargetContract(input)
       trackOperation(target, 'verify')
-      await publishState()
+      const expectedHash = target.relativePath ? hashText(workspaceFile(target.workspacePath, target.relativePath, 'read')) : undefined
+      const verifying = await publishState()
+      throwIfAborted(cancelable.signal)
+      started?.(verifying)
       const testRun = await executeTests(
         target.workspaceId,
         target.workspacePath,
@@ -1850,7 +1855,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       const { writtenPath, markdown } = persistContractToDisk(
         target.workspacePath,
         target.relativePath,
-        updated
+        updated,
+        expectedHash
       )
       busy = false
       lastNotice = `Tests ${testRun.passed ? 'passed' : 'failed'} (${testRun.command}).`
@@ -2063,7 +2069,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       const target = await resolveTargetContract(input, continuation)
       trackOperation(target, 'review')
       const { writtenPath: contractPath } = contractDocument(target.relativePath, target.contract)
-      const expectedHash = target.relativePath && (target.contract.reviewMode === 'headless' || continuation)
+      const expectedHash = target.relativePath
         ? hashText(workspaceFile(target.workspacePath, target.relativePath, 'read'))
         : undefined
       if (continuation && expectedHash !== continuation.expectedHash) {
@@ -2083,7 +2089,9 @@ export default async function activate(orca: OrcaWorkerApi) {
           workspaceId: target.workspaceId, relayId: target.contract.id, relativePath: contractPath
         }, 'review', target.contract.reviewer, cancelable.signal, started)
       } else {
-        await publishState()
+        const reviewing = await publishState()
+        throwIfAborted(cancelable.signal)
+        started?.(reviewing)
       }
 
       // 1. Gather real git diff (without noisy lockfiles) + run real tests first
@@ -2801,7 +2809,8 @@ export default async function activate(orca: OrcaWorkerApi) {
     return { ok: true }
   })
 
-  orca.panels.handle('relay.runTests', async (input, { signal }) => handleRunTests(input, signal))
+  orca.panels.handle('relay.runTests', async (input, { signal }) =>
+    panelTurn(handleRunTests, input, signal, 'Verification in progress.'))
   orca.panels.handle('relay.approveVerification', async (input) => handleApproveVerification(input))
   orca.panels.handle('relay.runPlanning', async (input, { signal }) =>
     panelTurn(handleRunPlanning, input, signal, 'Planning in progress.'))
@@ -2810,7 +2819,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     panelTurn(handleRunImplement, input, signal, 'Headless Implement in progress.')
   )
   orca.panels.handle('relay.runReview', async (input, { signal }) =>
-    panelTurn(handleRunReview, input, signal, 'Headless Review in progress.'))
+    panelTurn(handleRunReview, input, signal, 'Review in progress.'))
   orca.panels.handle('relay.captureVerdict', async (input) => handleCaptureVerdict(input))
   orca.panels.handle('relay.convertCounterexampleAndFix', async (input, { signal }) =>
     panelTurn(handleConvertCounterexampleAndFix, input, signal, 'Headless Fix in progress.')
@@ -2895,7 +2904,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   })
 
   orca.commands.register('agentRelay.runReview', async (_args, { signal }) => {
-    const res = await panelTurn(handleRunReview, { background: true }, signal, 'Headless Review in progress.')
+    const res = await panelTurn(handleRunReview, { background: true }, signal, 'Review in progress.')
     return res.message
   })
 

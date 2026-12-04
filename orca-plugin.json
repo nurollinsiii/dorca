@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "dorca",
   "name": "Dorca",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "author": {
     "name": "nurollinsiii",
     "url": "https://github.com/nurollinsiii"
@@ -233,6 +233,14 @@
         "description": "Local Docker image ID in sha256:<64 lowercase hex> form. Prepare the image with the project test dependencies.",
         "type": "string",
         "default": ""
+      },
+      {
+        "key": "testTimeoutMinutes",
+        "title": "Docker test timeout (minutes)",
+        "description": "Maximum runtime for the approved test command inside Docker.",
+        "type": "string",
+        "enum": ["2", "5", "15", "30"],
+        "default": "2"
       },
       {
         "key": "approvedTestCommand",
