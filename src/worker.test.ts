@@ -3,12 +3,14 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { REVIEW_VERDICT_MARKER_END, REVIEW_VERDICT_MARKER_START } from './harnesses'
-import { createDefaultRelayContract, parseRelayMarkdown, serializeRelayMarkdown } from './relay-format'
+import { DEFAULT_PLANNING, PLANNING_DEFAULTS_KEY, getPlanningSteps, planningConfigFields, type PlanningConfig } from './planning'
+import { createDefaultRelayContract, isNewRelayTemplate, parseRelayMarkdown, serializeRelayMarkdown } from './relay-format'
 import * as workerModule from './worker'
-import { detectDefaultTestCommand, setExecRunnerForTests, setOrcaCliRunnerForTests } from './worker'
+import { detectDefaultTestCommand, setExecRunnerForTests, setOrcaCliRunnerForTests, setTestRunnerForTests } from './worker'
 
-function createWorkspaceHost(wsPath: string) {
+function createWorkspaceHost(wsPath: string, settings: Record<string, string | boolean> = {}) {
   return mockHost({
+    settings,
     results: {
       'workspace.readContext': {
         workspaceId: 'ws-test-1',
@@ -51,11 +53,285 @@ function createWorkspaceHost(wsPath: string) {
   })
 }
 
+test('sequential planning resumes after a failed turn, refines the plan and gates implementation on approval', async () => {
+  const wsDir = mkdtempSync(path.join(tmpdir(), 'agent-relay-planning-'))
+  const host = createWorkspaceHost(wsDir)
+  const previousPath = process.env.PATH
+  let worker: Awaited<ReturnType<typeof mountWorker>> | undefined
+  try {
+    const binDir = path.join(wsDir, 'bin')
+    mkdirSync(binDir)
+    for (const name of ['claude', 'agy', 'codex']) {
+      const filename = process.platform === 'win32' ? `${name}.cmd` : name
+      writeFileSync(path.join(binDir, filename),
+        process.platform === 'win32' ? '@exit /b 0\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    }
+    process.env.PATH = [binDir, previousPath].filter(Boolean).join(path.delimiter)
+
+    const contract = createDefaultRelayContract({
+      id: 'planning-demo',
+      title: 'Plan the parser change',
+      goal: 'Preserve the value of escaped quotes.',
+      edgeCases: [{ text: 'Escaped quotes followed by a comma.', checked: false }],
+      implementer: { harness: 'codex', model: '', effort: 'high' },
+      implementMode: 'headless'
+    })
+    const relativePath = 'planning-demo.relay.md'
+    const relayFile = path.join(wsDir, relativePath)
+    const originalMarkdown = serializeRelayMarkdown(contract)
+    writeFileSync(relayFile, originalMarkdown)
+    const diskInput = { relayId: contract.id, relativePath }
+    // The custom editor sends its current buffer before Orca saves it to disk.
+    const input = { ...diskInput, contract: { ...contract, planning: DEFAULT_PLANNING } }
+    const providers: string[] = []
+    const notesReceived: string[] = []
+    let failedOnce = false
+    let implementationCalls = 0
+    setExecRunnerForTests(async (command, args) => {
+      const provider = path.basename(command).replace(/\.cmd$/, '')
+      const turnFile = args.find((arg) => arg.startsWith('Read '))!.split(' ')[1]!
+      const prompt = readFileSync(path.join(wsDir, turnFile), 'utf8')
+      if (turnFile.endsWith('planning-demo.turn.md')) {
+        implementationCalls += 1
+        assert.match(prompt, /Human-approved implementation plan/)
+        assert.match(prompt, /Synthesis with verification/)
+        return { exitCode: 0, stdout: '', stderr: '' }
+      }
+      providers.push(provider)
+      notesReceived.push(prompt)
+      assert.match(prompt, /Do not make changes/)
+      assert.equal(readFileSync(relayFile, 'utf8'), originalMarkdown)
+      if (provider === 'claude') {
+        assert.ok(args.includes('plan') && args.includes('Read,Grep,Glob') && args.includes('xhigh'))
+      } else if (provider === 'agy') {
+        assert.ok(args.includes('plan') && args.includes('--sandbox') && args.includes('gemini-4-neon-high'))
+        if (!failedOnce) {
+          failedOnce = true
+          return { exitCode: 1, stdout: '', stderr: 'Provider rate limit' }
+        }
+      } else {
+        assert.ok(args.includes('read-only') && args.includes('model_reasoning_effort=max') &&
+          args.includes('--output-schema'))
+      }
+      const reply = JSON.stringify({ notes: provider === 'codex' ? '## Synthesis with verification\n\nRun parser tests.' : `Finding from turn ${providers.length}` })
+      const stdout = provider === 'codex'
+        ? ['{"type":"thread.started"}', JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: reply } }),
+          '{"type":"turn.completed"}'].join('\n')
+        : provider === 'claude' ? JSON.stringify({ structured_output: JSON.parse(reply) })
+          : JSON.stringify({ response: reply })
+      return { exitCode: 0, stdout, stderr: '' }
+    })
+
+    worker = await mountWorker(workerModule, { host })
+    assert.match((await worker.request('relay.runImplement', input)).message, /approve the proposed plan/i)
+    const paused = await worker.request('relay.runPlanning', input)
+    assert.equal(paused.ok, false)
+    assert.match(paused.message, /Planning turn 2.*Provider rate limit/)
+    assert.equal(paused.state.planningProgress?.contributions.length, 1)
+    await worker.deactivate()
+
+    worker = await mountWorker(workerModule, { host })
+    const restored = await worker.request('relay.getState')
+    assert.equal(restored.planningProgress?.status, 'paused')
+    assert.match(restored.planningProgress?.error ?? '', /rate limit/)
+    assert.equal((await worker.request('relay.runImplement', diskInput)).ok, false)
+    const resumed = await worker.request('relay.runPlanning', input)
+    assert.equal(resumed.ok, true)
+    assert.equal(resumed.state.planningProgress?.status, 'ready')
+    assert.deepEqual(providers, ['claude', 'agy', 'agy', 'claude', 'agy', 'codex', 'claude', 'agy', 'codex'])
+    assert.match(notesReceived[2]!, /Finding from turn 1/)
+    assert.equal(implementationCalls, 0)
+
+    const refined = await worker.request('relay.runPlanning', { ...input, feedback: 'Include a test for a trailing comma.' })
+    assert.equal(refined.ok, true)
+    assert.equal(refined.state.planningProgress?.contributions.length, 11)
+    assert.match(notesReceived.at(-1)!, /Include a test for a trailing comma/)
+    assert.match(notesReceived.at(-1)!, /Finding from turn 1/)
+
+    const stale = { ...input, contract: { ...input.contract, goal: 'Change the goal.' } }
+    assert.equal((await worker.request('relay.approvePlan', stale)).ok, false)
+    const approved = await worker.request('relay.approvePlan', input)
+    assert.equal(approved.ok, true)
+    assert.equal(approved.state.planningProgress?.status, 'approved')
+    const saved = parseRelayMarkdown(readFileSync(relayFile, 'utf8')).contract!
+    assert.equal(saved.phase, 'plan')
+    assert.equal(saved.approvedPlan?.text, '## Synthesis with verification\n\nRun parser tests.')
+    assert.equal(implementationCalls, 0)
+    assert.equal((await worker.request('relay.runImplement', { ...stale, contract: { ...saved, goal: stale.contract.goal } })).ok, false)
+    assert.equal((await worker.request('relay.runImplement', diskInput)).ok, true)
+    assert.equal(implementationCalls, 1)
+  } finally {
+    await worker?.deactivate()
+    process.env.PATH = previousPath
+    setExecRunnerForTests(null)
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('planning uses only enabled agents in the initial run and refinements', async () => {
+  const withoutCritic: PlanningConfig = {
+    ...DEFAULT_PLANNING, critic: { ...DEFAULT_PLANNING.critic, disabled: true }
+  }
+  const withoutSynthesizer: PlanningConfig = {
+    ...DEFAULT_PLANNING, synthesizer: { ...DEFAULT_PLANNING.synthesizer, disabled: true }
+  }
+  for (const refinement of [false, true]) {
+    assert.deepEqual(getPlanningSteps(withoutCritic, refinement).map(({ slot }) => slot), ['drafter', 'synthesizer'])
+    assert.deepEqual(getPlanningSteps(withoutSynthesizer, refinement).map(({ slot }) => slot), ['drafter', 'critic', 'drafter'])
+  }
+  const wsDir = mkdtempSync(path.join(tmpdir(), 'agent-relay-solo-planner-'))
+  const previousPath = process.env.PATH
+  let worker: Awaited<ReturnType<typeof mountWorker>> | undefined
+  try {
+    const bin = process.platform === 'win32' ? 'claude.cmd' : 'claude'
+    writeFileSync(path.join(wsDir, bin), '', { mode: 0o755 })
+    process.env.PATH = [wsDir, previousPath].filter(Boolean).join(path.delimiter)
+    const planning = { ...withoutCritic, synthesizer: withoutSynthesizer.synthesizer }
+    const contract = createDefaultRelayContract({ id: 'solo', goal: 'Plan a small documentation fix.', planning })
+    const relativePath = 'solo.relay.md'
+    const fullPath = path.join(wsDir, relativePath)
+    writeFileSync(fullPath, serializeRelayMarkdown(contract))
+    const prompts: string[] = []
+    setExecRunnerForTests(async (command, args) => {
+      if (command === 'git') {
+        const stdout = args[0] === 'status' ? ' M docs/parser.md\n' : '+Example change to the parser documentation\n'
+        return { exitCode: 0, stdout, stderr: '' }
+      }
+      assert.equal(path.basename(command), bin)
+      const turnFile = args.find((arg) => arg.startsWith('Read '))!.split(' ')[1]!
+      prompts.push(readFileSync(path.join(wsDir, turnFile), 'utf8'))
+      return { exitCode: 0, stdout: JSON.stringify({ notes: 'Final documentation plan.' }), stderr: '' }
+    })
+    worker = await mountWorker(workerModule, { host: createWorkspaceHost(wsDir) })
+    const input = { relayId: contract.id, relativePath }
+    const run = await worker.request('relay.runPlanning', input)
+    assert.equal(run.ok, true)
+    assert.equal(run.state.planningProgress?.totalTurns, 1)
+    assert.equal(run.state.planningProgress?.status, 'ready')
+    const revised = await worker.request('relay.runPlanning', { ...input, feedback: 'Cover existing examples.' })
+    assert.equal(revised.ok, true)
+    assert.equal(revised.state.planningProgress?.totalTurns, 2)
+    assert.equal(prompts.length, 2)
+    assert.match(prompts[0]!, /Synthesize the final implementation plan/)
+    assert.match(prompts[1]!, /Cover existing examples/)
+    assert.match(prompts[1]!, /Synthesize the final implementation plan/)
+    const approved = await worker.request('relay.approvePlan', input)
+    assert.equal(approved.ok, true)
+    const saved = parseRelayMarkdown(readFileSync(fullPath, 'utf8')).contract
+    assert.deepEqual(saved?.planning, planning)
+    assert.equal(saved?.approvedPlan?.text, 'Final documentation plan.')
+
+    // The review challenges the approach and sends its evidence back to the enabled planner.
+    const failure = {
+      verdict: 'FAIL' as const, summary: 'The example contradicts the documented behavior.', evidence: 'docs/parser.md:12',
+      counterexample: { input: 'quoted value', expected: 'keeps quotes', actual: 'drops quotes', fileHint: 'docs/parser.md', convertedToTest: false }
+    }
+    writeFileSync(fullPath, serializeRelayMarkdown({ ...saved!, phase: 'gate', fixRound: 1, review: failure }))
+    setTestRunnerForTests(async () => ({ exitCode: 1, stdout: 'Example verification failed.', stderr: '' }))
+    const failedVerification = await worker.request('relay.runTests', input)
+    assert.equal(failedVerification.ok, false)
+    assert.match(failedVerification.state.activeContract?.lastTestStatus ?? '', /FAIL/)
+    const replan = await worker.request('relay.gateDecision', { ...input, decision: 'replanWithFindings' })
+    assert.equal(replan.ok, true)
+    const reopened = parseRelayMarkdown(readFileSync(fullPath, 'utf8')).contract!
+    assert.equal(reopened.phase, 'plan')
+    assert.equal(reopened.approvedPlan, undefined)
+    assert.equal(reopened.review.verdict, 'PENDING')
+    assert.equal(reopened.fixRound, 0)
+    assert.equal(prompts.length, 2)
+    assert.equal((await worker.request('relay.approvePlan', input)).ok, false)
+    assert.equal((await worker.request('relay.runPlanning', input)).ok, true)
+    const replanningPrompt = prompts.at(-1)!
+    assert.match(replanningPrompt, /Final documentation plan/)
+    assert.match(replanningPrompt, /drops quotes/)
+    assert.match(replanningPrompt, /Example verification failed/)
+    assert.match(replanningPrompt, /Example change to the parser documentation/)
+    assert.equal((await worker.request('relay.approvePlan', input)).ok, true)
+  } finally {
+    await worker?.deactivate()
+    setExecRunnerForTests(null)
+    setTestRunnerForTests(null)
+    process.env.PATH = previousPath
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('creating a contract twice opens a clean file and both creation paths use saved agent defaults', async () => {
+  const wsDir = mkdtempSync(path.join(tmpdir(), 'agent-relay-defaults-'))
+  try {
+    const host = createWorkspaceHost(wsDir, {
+      defaultImplementerHarness: 'codex',
+      defaultImplementerModel: 'Harness default',
+      defaultReviewerHarness: 'claude',
+      defaultReviewerModel: 'Harness default'
+    })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const originalContract = createDefaultRelayContract({
+        id: 'harness-defaults',
+        phase: 'accepted',
+        goal: 'Old goal',
+        scope: ['Old scope'],
+        edgeCases: [{ text: 'Old edge case', checked: true }]
+      })
+      const original = serializeRelayMarkdown(originalContract)
+      const existingPath = path.join(wsDir, 'harness-defaults.relay.md')
+      writeFileSync(existingPath, original)
+
+      const preset: PlanningConfig = {
+        ...DEFAULT_PLANNING,
+        drafter: { ...DEFAULT_PLANNING.drafter, model: 'opus', effort: 'high' },
+        critic: { ...DEFAULT_PLANNING.critic, disabled: true }
+      }
+      await host.worker.call('storage.set', { key: PLANNING_DEFAULTS_KEY, value: planningConfigFields(preset) })
+      const result = await worker.request('relay.createContract', { title: 'Harness Defaults' })
+      assert.equal(result.ok, true)
+      assert.equal(result.state.activeRelativePath, 'harness-defaults-2.relay.md')
+      const { contract } = parseRelayMarkdown(readFileSync(path.join(wsDir, 'harness-defaults-2.relay.md'), 'utf8'))
+      assert.equal(contract?.implementer.harness, 'codex')
+      assert.equal(contract.implementer.model, '')
+      assert.equal(contract.reviewer.harness, 'claude')
+      assert.equal(contract.reviewer.model, '')
+      assert.deepEqual(contract.planning, preset)
+      assert.equal(contract.goal, '')
+      assert.deepEqual(contract.scope, [])
+      assert.deepEqual(contract.edgeCases, [])
+      assert.equal(contract.phase, 'plan')
+      assert.equal((await worker.request('relay.createContract', { title: 'Harness Defaults' })).state.activeRelativePath,
+        'harness-defaults-3.relay.md')
+
+      const template = readFileSync(path.join(process.cwd(), 'templates/default.relay.md'), 'utf8')
+      assert.equal(isNewRelayTemplate(template), true)
+      assert.equal(isNewRelayTemplate(template.replace('## Goal', '## Goal\nA retained goal')), false)
+      const firstDraft = parseRelayMarkdown((await worker.request('relay.newContractDraft')).markdown).contract!
+      const secondDraft = parseRelayMarkdown((await worker.request('relay.newContractDraft')).markdown).contract!
+      assert.notEqual(firstDraft.id, secondDraft.id)
+      assert.deepEqual(firstDraft.planning, preset)
+      assert.equal(firstDraft.goal, '')
+      assert.deepEqual(firstDraft.scope, [])
+      assert.deepEqual(firstDraft.edgeCases, [])
+      assert.equal(isNewRelayTemplate(serializeRelayMarkdown(firstDraft)), false)
+      assert.match((await worker.request('relay.runPlanning', { relayId: firstDraft.id, contract: firstDraft })).message,
+        /Save this Relay contract/)
+      assert.equal(readFileSync(existingPath, 'utf8'), original)
+      assert.equal((await worker.request('relay.getState', { selectRelayId: contract.id })).activeRelativePath,
+        'harness-defaults-2.relay.md')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
 test('full relay lifecycle: create -> plan gate -> implement -> headless review FAIL -> fix 1/1 -> interactive review PASS + hook guard -> accept', async () => {
   const wsDir = mkdtempSync(path.join(tmpdir(), 'agent-relay-ws-'))
   writeFileSync(path.join(wsDir, 'package.json'), '{"name":"demo","scripts":{"test":"node --test"}}')
 
-  const host = createWorkspaceHost(wsDir)
+  const host = createWorkspaceHost(wsDir, { defaultSequentialPlanning: false })
+  const previousPath = process.env.PATH
+  const binDir = path.join(wsDir, 'bin')
+  const agyPath = path.join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
   const launchedCliCalls: string[][] = []
   const execCalls: { command: string; args: string[] }[] = []
 
@@ -64,16 +340,15 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
     return {
       ok: true,
       result: {
-        launch: {
-          outcome: {
-            kind: 'terminal',
-            handle: `term-${launchedCliCalls.length}`
-          }
+        outcome: {
+          kind: 'terminal',
+          handle: `term-${launchedCliCalls.length}`
         }
       }
     }
   })
 
+  setTestRunnerForTests(async () => ({ exitCode: 1, stdout: 'FAIL empty input test', stderr: '' }))
   setExecRunnerForTests(async (command, args) => {
     execCalls.push({ command, args: [...args] })
     const cmdBase = path.basename(command).toLowerCase()
@@ -85,7 +360,7 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
         stderr: ''
       }
     }
-    if (args.includes('--output-format') && args.includes('json')) {
+    if (command === agyPath && args.includes('--output-format') && args.includes('json')) {
       return {
         exitCode: 0,
         stdout: JSON.stringify({
@@ -106,6 +381,9 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
   })
 
   try {
+    mkdirSync(binDir)
+    writeFileSync(agyPath, process.platform === 'win32' ? '@exit /b 0\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    process.env.PATH = [binDir, previousPath].filter(Boolean).join(path.delimiter)
     const worker = await mountWorker(workerModule, { host })
 
     // 1. Create contract
@@ -144,6 +422,7 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
     })
     assert.equal(implRes.ok, true)
     assert.equal(implRes.state.activeContract?.phase, 'implement')
+    assert.equal(implRes.state.activeSession?.terminalId, 'term-1')
     assert.equal(launchedCliCalls.length, 1)
     assert.ok(launchedCliCalls[0]!.includes('claude-sonnet-5-5-high'))
     assert.ok(existsSync(path.join(wsDir, '.orca', 'relay', 'empty-input.turn.md')))
@@ -151,7 +430,7 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
 
     // 5. Run Headless Review -> receives FAIL + structured counterexample
     const revRes = await worker.request('relay.runReview', { relayId: validContract.id })
-    assert.equal(revRes.ok, true)
+    assert.equal(revRes.ok, true, revRes.message)
     assert.equal(revRes.state.activeContract?.review.verdict, 'FAIL')
     assert.equal(revRes.state.activeContract?.review.counterexample?.fileHint, 'src/app.ts:14')
     const turnFileOnReview = readFileSync(
@@ -226,6 +505,13 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
     assert.equal(allowedRead.kind, 'continue')
 
     // Capture verdict from Reviewer terminal
+    const otherContract = createDefaultRelayContract({ id: 'other', title: 'Other task' })
+    const otherMarkdown = serializeRelayMarkdown(otherContract)
+    const otherPath = path.join(wsDir, 'other.relay.md')
+    writeFileSync(otherPath, otherMarkdown, 'utf8')
+    const incorrectCapture = await worker.request('relay.captureVerdict', { relayId: otherContract.id })
+    assert.equal(incorrectCapture.ok, false)
+    assert.equal(readFileSync(otherPath, 'utf8'), otherMarkdown)
     const capRes = await worker.request('relay.captureVerdict', { relayId: validContract.id })
     assert.equal(capRes.ok, true)
     assert.equal(capRes.state.activeContract?.review.verdict, 'PASS')
@@ -271,6 +557,8 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
     const turnFileAbs = path.join(wsDir, '.orca', 'relay', `${validContract.id}.turn.md`)
     assert.equal(existsSync(turnFileAbs), true)
 
+    const otherSelected = await worker.request('relay.getState', { selectRelativePath: 'other.relay.md' })
+    assert.equal(otherSelected.activeContract?.id, otherContract.id)
     await worker.emit('agent.status.changed', {
       workspaceId: 'ws-test-1',
       paneKey: 'pane-impl',
@@ -278,8 +566,9 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
       state: 'done',
       receivedAt: Date.now()
     })
-    const postAutoState = await worker.request('relay.getState')
+    const postAutoState = await worker.request('relay.getState', { selectRelayId: validContract.id })
     assert.equal(postAutoState.activeContract?.phase, 'gate')
+    assert.equal(readFileSync(otherPath, 'utf8'), otherMarkdown)
 
     // 10. Human Gate: Accept cleans up temporary .turn.md and returns suggestedCommitMessage
     const acceptRes = await worker.request('relay.gateDecision', {
@@ -299,14 +588,9 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
     })
     const launchesBeforeCancel = host.callsOf('agent.launch').length
     let cancelSignalSeen = false
-    setExecRunnerForTests(
-      (command, args, _cwd, _timeoutMs, signal) =>
+    setTestRunnerForTests(
+      (_workspace, _command, _policy, signal) =>
         new Promise((resolve) => {
-          const cmdBase = path.basename(command).toLowerCase()
-          if (cmdBase === 'git') {
-            resolve({ exitCode: 0, stdout: '', stderr: '' })
-            return
-          }
           const timer = setTimeout(() => resolve({ exitCode: 0, stdout: 'ok', stderr: '' }), 250)
           signal?.addEventListener(
             'abort',
@@ -353,8 +637,192 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
 
     await worker.deactivate()
   } finally {
+    if (previousPath === undefined) delete process.env.PATH
+    else process.env.PATH = previousPath
+    setTestRunnerForTests(null)
     setExecRunnerForTests(null)
     setOrcaCliRunnerForTests(null)
     rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('a failed headless Fix preserves its round and the error survives a worker restart', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-fix-retry-'))
+  const relativePath = 'fix-retry.relay.md'
+  const file = path.join(root, relativePath)
+  const host = createWorkspaceHost(root, { customCommandTemplate: 'test-review-cli {promptFile}' })
+  const original = serializeRelayMarkdown(createDefaultRelayContract({
+    id: 'fix-retry',
+    phase: 'review',
+    implementMode: 'headless',
+    implementer: { harness: 'custom', model: '', effort: 'default' },
+    review: {
+      verdict: 'FAIL', summary: 'Greeting needs punctuation.', evidence: 'hello.ts',
+      counterexample: { input: 'greet()', expected: 'hello!', actual: 'hello', fileHint: 'hello.ts', convertedToTest: false }
+    }
+  }))
+  writeFileSync(file, original)
+  try {
+    setExecRunnerForTests(async () => {
+      assert.equal(readFileSync(file, 'utf8'), original)
+      return { exitCode: 1, stdout: '', stderr: 'Fix CLI stopped before completing.' }
+    })
+    const firstWorker = await mountWorker(workerModule, { host })
+    try {
+      const attempt = await firstWorker.request('relay.convertCounterexampleAndFix', { relativePath })
+      assert.equal(attempt.ok, false)
+      assert.match(attempt.message, /Fix CLI stopped before completing/)
+      assert.equal(attempt.state.activeContract?.fixRound, 0)
+      assert.equal(readFileSync(file, 'utf8'), original)
+    } finally {
+      await firstWorker.deactivate()
+    }
+
+    setExecRunnerForTests(async () => ({ exitCode: 0, stdout: 'Fixed.', stderr: '' }))
+    const secondWorker = await mountWorker(workerModule, { host })
+    try {
+      const recovered = await secondWorker.request('relay.getState')
+      assert.match(recovered.lastError ?? '', /Fix CLI stopped before completing/)
+      const retried = await secondWorker.request('relay.convertCounterexampleAndFix', { relativePath })
+      assert.equal(retried.ok, true, retried.message)
+      assert.equal(retried.state.activeContract?.fixRound, 1)
+      assert.equal(retried.state.lastError, null)
+    } finally {
+      await secondWorker.deactivate()
+    }
+  } finally {
+    setExecRunnerForTests(null)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('OpenRouter implement, review and fix use the exact current role models and only the worker receives the saved key', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-openrouter-'))
+  const relativePath = 'routing.relay.md'
+  const file = path.join(root, relativePath)
+  const key = 'sk-or-v1-fake-key-for-offline-tests-only'
+  const originalFetch = globalThis.fetch
+  const host = createWorkspaceHost(root)
+  const requests: string[] = []
+  let response: object = { edits: [] }
+  let status = 200
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), 'https://openrouter.ai/api/v1/chat/completions')
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer ' + key)
+    assert.equal(init?.redirect, 'error')
+    const body = String(init?.body)
+    assert.ok(!body.includes(key))
+    requests.push(JSON.parse(body).model)
+    return Response.json(status === 200
+      ? { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(response) } }] }
+      : { error: { message: key } }, { status })
+  }
+  setExecRunnerForTests(async (command) => {
+    assert.equal(command, 'git')
+    return { exitCode: 0, stdout: '', stderr: '' }
+  })
+  setTestRunnerForTests(async () => ({ exitCode: 0, stdout: 'isolated checks passed', stderr: '' }))
+  try {
+    const original = createDefaultRelayContract({
+      id: 'routing', goal: 'Create and update the greeting using the selected model.',
+      scope: ['hello.ts'], edgeCases: [{ text: 'Switching models keeps role choices independent.', checked: false }]
+    })
+    writeFileSync(file, serializeRelayMarkdown(original))
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const first = 'sample/implement-v1:free'
+      const second = '~other/new-implementer'
+      const reviewer = '@preset/team-review'
+      const update = await worker.request('relay.updateContractConfig', {
+        relativePath, implementer: { harness: 'openrouter', model: first },
+        reviewer: { harness: 'openrouter', model: reviewer }
+      })
+      assert.equal(update.state.activeContract?.implementMode, 'headless')
+      const missingKey = await worker.request('relay.runImplement', { relativePath })
+      assert.equal(missingKey.ok, false)
+      assert.match(missingKey.message, /Save an OpenRouter API key/)
+      assert.equal(requests.length, 0)
+
+      host.respond('secrets.get', { value: key })
+      response = { edits: [{ path: 'hello.ts', before: null, after: 'hello\r\n' }] }
+      const implement = await worker.request('relay.runImplement', { relativePath })
+      assert.equal(implement.ok, true, implement.message)
+      assert.equal(implement.state.busy, false)
+      assert.equal(readFileSync(path.join(root, 'hello.ts'), 'utf8'), 'hello\r\n')
+
+      response = { verdict: 'FAIL', summary: 'Greeting needs punctuation.', evidence: 'hello.ts',
+        counterexample: { input: 'greet()', expected: 'hello!', actual: 'hello', fileHint: 'hello.ts' } }
+      const contractBeforeReview = readFileSync(file, 'utf8')
+      const reviewFetch = globalThis.fetch
+      globalThis.fetch = (url, init) => {
+        assert.equal(readFileSync(file, 'utf8'), contractBeforeReview)
+        return reviewFetch(url, init)
+      }
+      const review = await worker.request('relay.runReview', { relativePath })
+      globalThis.fetch = reviewFetch
+      assert.equal(review.ok, true, review.message)
+      assert.equal(review.state.activeContract?.review.verdict, 'FAIL')
+      const swap = await worker.request('relay.updateContractConfig', { relativePath, implementer: { model: second } })
+      assert.equal(swap.state.activeContract?.reviewer.model, reviewer)
+      status = 429
+      const failedFix = await worker.request('relay.convertCounterexampleAndFix', { relativePath })
+      assert.equal(failedFix.ok, false)
+      assert.equal(failedFix.state.activeContract?.fixRound, 0)
+      status = 200
+      const fetchChat = globalThis.fetch
+      globalThis.fetch = async (url, init) => {
+        const { messages } = JSON.parse(String(init?.body))
+        response = messages.length === 2 ? { read: ['hello.ts'] }
+          : { edits: [{ path: 'hello.ts', before: 'hello', after: 'hello!' }] }
+        return fetchChat(url, init)
+      }
+      const fix = await worker.request('relay.convertCounterexampleAndFix', { relativePath })
+      assert.equal(fix.ok, true, fix.message)
+      assert.equal(readFileSync(path.join(root, 'hello.ts'), 'utf8'), 'hello!\r\n')
+      globalThis.fetch = fetchChat
+      const otherReviewer = 'another/new-reviewer'
+      await worker.request('relay.updateContractConfig', { relativePath, reviewer: { model: otherReviewer } })
+      response = { edits: [{ path: 'forbidden.ts', before: null, after: 'x' }] }
+      const invalidReview = await worker.request('relay.runReview', { relativePath })
+      assert.equal(invalidReview.ok, false)
+      assert.equal(existsSync(path.join(root, 'forbidden.ts')), false)
+      assert.deepEqual(requests, [first, reviewer, second, second, second, otherReviewer])
+
+      status = 401
+      const denied = await worker.request('relay.runImplement', { relativePath })
+      assert.equal(denied.ok, false)
+      assert.match(denied.message, /401/)
+      assert.ok(!JSON.stringify([denied, worker.posts, host.data().storage]).includes(key))
+      assert.ok(!readFileSync(file, 'utf8').includes(key))
+      assert.ok(!readFileSync(path.join(root, '.orca', 'relay', 'routing.turn.md'), 'utf8').includes(key))
+
+      let notifyStarted!: () => void
+      const fetching = new Promise<void>(resolve => { notifyStarted = resolve })
+      let notifyCanceled!: () => void
+      const canceled = new Promise<void>(resolve => { notifyCanceled = resolve })
+      globalThis.fetch = async (_url, init) => new Promise((_resolve, reject) => {
+        notifyStarted()
+        init!.signal!.addEventListener('abort', () => {
+          notifyCanceled()
+          reject(new Error('aborted'))
+        }, { once: true })
+      })
+      const started = await worker.request('relay.runImplement', { relativePath, background: true })
+      assert.equal(started.ok, true)
+      assert.equal(started.state.busy, true)
+      await fetching
+      const overlap = await worker.request('relay.runImplement', { relativePath })
+      assert.equal(overlap.ok, false)
+      assert.equal((await worker.request('relay.cancelAction')).ok, true)
+      await canceled
+      assert.equal((await worker.request('relay.getState')).busy, false)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    setExecRunnerForTests(null)
+    setTestRunnerForTests(null)
+    rmSync(root, { recursive: true, force: true })
   }
 })

@@ -1,8 +1,12 @@
+import type { OpenRouterUsage } from './openrouter'
 import type { HarnessInfo, ModelOption, RelayTurnRole } from './harnesses'
 import type { RelayContract, RelayPhase, ReviewVerdict } from './relay-format'
 import type { EffortLevel, ExecutionMode, HarnessId, MaxFixRounds } from './security'
+import type { PlanningProgress } from './planning'
 
-export type GateDecision = 'accept' | 'replan' | 'resumeSession'
+export const OPENROUTER_SECRET = 'openrouterApiKey'
+
+export type GateDecision = 'accept' | 'replan' | 'replanWithFindings' | 'resumeSession'
 
 export interface ContractFileSummary {
   id: string
@@ -48,6 +52,7 @@ export interface RelayPluginState {
   lastTestRun: TestRunResult | null
   lastGitDiffSummary: string
   scopeDrift?: string[]
+  planningProgress?: PlanningProgress
   suggestedCommitMessage?: string | null
   busy: boolean
   lastNotice: string | null
@@ -55,10 +60,17 @@ export interface RelayPluginState {
 }
 
 export interface RelayContractActionInput {
+  /** Return after a headless OpenRouter turn starts. Progress and completion arrive as panel events. */
+  background?: boolean
   relayId?: string
+  workspaceId?: string
   relativePath?: string
   contract?: RelayContract
   rawMarkdown?: string
+}
+
+export interface RelayRunPlanningInput extends RelayContractActionInput {
+  feedback?: string
 }
 
 export interface RelayCreateContractInput {
@@ -104,8 +116,12 @@ export interface RelayCommandResult {
 
 declare module 'orca' {
   interface PluginRequests {
+    'relay.openRouterUsage': {
+      input: undefined
+      output: { configured: boolean; usage: OpenRouterUsage | null; error?: string }
+    }
     'relay.getState': {
-      input: { selectRelativePath?: string } | undefined
+      input: { selectRelativePath?: string; selectRelayId?: string } | undefined
       output: RelayPluginState
     }
     'relay.discoverModels': {
@@ -115,6 +131,10 @@ declare module 'orca' {
     'relay.createContract': {
       input: RelayCreateContractInput | undefined
       output: RelayCommandResult
+    }
+    'relay.newContractDraft': {
+      input: undefined
+      output: { markdown: string }
     }
     'relay.openContract': {
       input: { relativePath: string }
@@ -126,6 +146,14 @@ declare module 'orca' {
     }
     'relay.runImplement': {
       input: RelayContractActionInput | undefined
+      output: RelayCommandResult
+    }
+    'relay.runPlanning': {
+      input: RelayRunPlanningInput
+      output: RelayCommandResult
+    }
+    'relay.approvePlan': {
+      input: RelayContractActionInput
       output: RelayCommandResult
     }
     'relay.runReview': {

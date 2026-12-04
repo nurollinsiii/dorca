@@ -21,6 +21,8 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
+import { OpenRouterAccount, OpenRouterModelInput } from './openrouter-panel'
+import { canReplanWithFindings } from './planning'
 import type { RelayCommandResult, RelayPluginState } from './protocol'
 import { validateContractForImplement, type RelayPhase } from './relay-format'
 import type { EffortLevel, ExecutionMode, HarnessId, MaxFixRounds } from './security'
@@ -34,6 +36,7 @@ const HARNESS_FALLBACK_OPTIONS: readonly { value: HarnessId; label: string }[] =
   { value: 'codex', label: 'Codex' },
   { value: 'cursor', label: 'Cursor CLI' },
   { value: 'opencode', label: 'OpenCode' },
+  { value: 'openrouter', label: 'OpenRouter' },
   { value: 'custom', label: 'Custom CLI' }
 ]
 
@@ -202,6 +205,10 @@ export default function AgentRelayPanel() {
   const newTitle = read(newTitleAtom)
   const isBusy = read(actionBusyAtom) || state.busy
   const contract = state.activeContract
+  const replanWithFindings = contract ? canReplanWithFindings(contract) : false
+  const planning = state.planningProgress
+  const preImplementPlanning = contract?.phase === 'plan' && Boolean(contract.planning || planning)
+  const needsApproval = Boolean(contract?.planning || planning) && planning?.status !== 'approved'
 
   const phaseOrder: RelayPhase[] = ['plan', 'implement', 'review', 'fix', 'gate']
   const currentPhaseIdx = contract ? phaseOrder.indexOf(contract.phase) : -1
@@ -209,7 +216,7 @@ export default function AgentRelayPanel() {
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
-        <Heading level={2}>Agent Relay</Heading>
+        <Heading level={2}>Dorca</Heading>
         <Row gap="xs">
           {state.branch ? <Badge tone="neutral">{state.branch}</Badge> : null}
           <Button
@@ -235,6 +242,8 @@ export default function AgentRelayPanel() {
           <Text size="sm">{state.lastNotice}</Text>
         </Callout>
       ) : null}
+
+      <OpenRouterAccount busy={isBusy} />
 
       <Card
         title="Contracts (.relay.md)"
@@ -330,7 +339,25 @@ export default function AgentRelayPanel() {
                 {contract.phase === 'accepted' ? <Badge tone="success">Accepted</Badge> : null}
               </Row>
 
-              {(() => {
+              {preImplementPlanning ? (
+                <Callout tone="accent" title="Sequential Planning">
+                  <Text size="sm">
+                    {planning?.status === 'running' && planning.currentAgent
+                      ? `Running turn ${planning.contributions.length + 1} of ${planning.totalTurns} · ${planning.currentAgent.model || planning.currentAgent.harness}`
+                      : planning?.status === 'ready' ? 'Read the proposed plan in the contract editor and approve it or request a refinement.'
+                        : planning?.status === 'paused' ? 'Open the contract editor to see the paused turn and resume planning.'
+                          : planning?.status === 'approved' ? 'Plan approved. Run Implement when you’re ready.'
+                            : 'Open the contract editor to run and approve the plan.'}
+                  </Text>
+                  <Button size="xs" variant="outline" onPress={() => {
+                    if (state.activeRelativePath) void plugin.request('relay.openContract', { relativePath: state.activeRelativePath })
+                  }}>
+                    Open Contract
+                  </Button>
+                </Callout>
+              ) : null}
+
+              {(!preImplementPlanning || !needsApproval) && (() => {
                 const check = validateContractForImplement(contract)
                 if (check.ok) return null
                 return (
@@ -346,13 +373,14 @@ export default function AgentRelayPanel() {
                   variant="solid"
                   tone="accent"
                   icon="play"
-                  disabled={isBusy || !validateContractForImplement(contract).ok}
+                  disabled={isBusy || needsApproval || !validateContractForImplement(contract).ok}
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.runImplement', {
+                        background: contract.implementer.harness === 'openrouter',
                         relayId: contract.id,
                         relativePath: state.activeRelativePath ?? undefined
-                      })
+                      }, { timeoutMs: 120_000 })
                     )
                   }
                 >
@@ -362,13 +390,14 @@ export default function AgentRelayPanel() {
                   size="sm"
                   variant="outline"
                   icon="search"
-                  disabled={isBusy}
+                  disabled={isBusy || preImplementPlanning}
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.runReview', {
+                        background: contract.reviewer.harness === 'openrouter',
                         relayId: contract.id,
                         relativePath: state.activeRelativePath ?? undefined
-                      })
+                      }, { timeoutMs: 120_000 })
                     )
                   }
                 >
@@ -380,6 +409,7 @@ export default function AgentRelayPanel() {
                   icon="wrench"
                   disabled={
                     isBusy ||
+                    needsApproval ||
                     contract.review.verdict !== 'FAIL' ||
                     !contract.review.counterexample ||
                     contract.fixRound >= contract.maxFixRounds
@@ -387,9 +417,10 @@ export default function AgentRelayPanel() {
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.convertCounterexampleAndFix', {
+                        background: contract.implementer.harness === 'openrouter',
                         relayId: contract.id,
                         relativePath: state.activeRelativePath ?? undefined
-                      })
+                      }, { timeoutMs: 120_000 })
                     )
                   }
                 >
@@ -415,7 +446,7 @@ export default function AgentRelayPanel() {
                   size="sm"
                   tone="success"
                   icon="check"
-                  disabled={isBusy}
+                  disabled={isBusy || preImplementPlanning}
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.gateDecision', {
@@ -432,18 +463,18 @@ export default function AgentRelayPanel() {
                   size="sm"
                   variant="outline"
                   icon="edit"
-                  disabled={isBusy}
+                  disabled={isBusy || (replanWithFindings && state.activeSession?.state === 'working')}
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.gateDecision', {
                         relayId: contract.id,
                         relativePath: state.activeRelativePath ?? undefined,
-                        decision: 'replan'
-                      })
+                        decision: replanWithFindings ? 'replanWithFindings' : 'replan'
+                      }, { timeoutMs: 120_000 })
                     )
                   }
                 >
-                  Replan
+                  {replanWithFindings ? 'Replan with Findings' : 'Replan'}
                 </Button>
                 <Button
                   size="sm"
@@ -496,29 +527,37 @@ export default function AgentRelayPanel() {
                     )
                   }
                 />
-                <Select
-                  label="Implementer Model"
-                  labelHidden
-                  value={contract.implementer.model || DEFAULT_MODEL_VALUE}
-                  options={modelSelectOptions(state, contract.implementer.harness, contract.implementer.model)}
-                  disabled={isBusy}
-                  onChange={(value) =>
-                    void runAction(() =>
-                      plugin.request('relay.updateContractConfig', {
-                        relayId: contract.id,
-                        relativePath: state.activeRelativePath ?? undefined,
-                        implementer: { model: value === DEFAULT_MODEL_VALUE ? '' : value }
-                      })
-                    )
-                  }
-                />
+                {contract.implementer.harness === 'openrouter' ? (
+                  <OpenRouterModelInput role="implementer" model={contract.implementer.model}
+                    contractPath={(state.workspaceId ?? '') + '/' + state.activeRelativePath} disabled={isBusy}
+                    save={(model) => void runAction(() => plugin.request('relay.updateContractConfig', {
+                      relayId: contract.id, relativePath: state.activeRelativePath ?? undefined, implementer: { model }
+                    }))} />
+                ) : (
+                  <Select
+                    label="Implementer Model"
+                    labelHidden
+                    value={contract.implementer.model || DEFAULT_MODEL_VALUE}
+                    options={modelSelectOptions(state, contract.implementer.harness, contract.implementer.model)}
+                    disabled={isBusy}
+                    onChange={(value) =>
+                      void runAction(() =>
+                        plugin.request('relay.updateContractConfig', {
+                          relayId: contract.id,
+                          relativePath: state.activeRelativePath ?? undefined,
+                          implementer: { model: value === DEFAULT_MODEL_VALUE ? '' : value }
+                        })
+                      )
+                    }
+                  />
+                )}
                 <Row gap="xs">
                   <Select
                     label="Implementer Effort"
                     labelHidden
-                    value={contract.implementer.effort}
+                    value={contract.implementer.harness === 'openrouter' ? 'default' : contract.implementer.effort}
                     options={[...EFFORT_OPTIONS]}
-                    disabled={isBusy}
+                    disabled={isBusy || contract.implementer.harness === 'openrouter'}
                     onChange={(value) =>
                       void runAction(() =>
                         plugin.request('relay.updateContractConfig', {
@@ -534,7 +573,7 @@ export default function AgentRelayPanel() {
                     labelHidden
                     value={contract.implementMode}
                     options={[...MODE_OPTIONS]}
-                    disabled={isBusy}
+                    disabled={isBusy || contract.implementer.harness === 'openrouter'}
                     onChange={(value) =>
                       void runAction(() =>
                         plugin.request('relay.updateContractConfig', {
@@ -570,29 +609,37 @@ export default function AgentRelayPanel() {
                     )
                   }
                 />
-                <Select
-                  label="Reviewer Model"
-                  labelHidden
-                  value={contract.reviewer.model || DEFAULT_MODEL_VALUE}
-                  options={modelSelectOptions(state, contract.reviewer.harness, contract.reviewer.model)}
-                  disabled={isBusy}
-                  onChange={(value) =>
-                    void runAction(() =>
-                      plugin.request('relay.updateContractConfig', {
-                        relayId: contract.id,
-                        relativePath: state.activeRelativePath ?? undefined,
-                        reviewer: { model: value === DEFAULT_MODEL_VALUE ? '' : value }
-                      })
-                    )
-                  }
-                />
+                {contract.reviewer.harness === 'openrouter' ? (
+                  <OpenRouterModelInput role="reviewer" model={contract.reviewer.model}
+                    contractPath={(state.workspaceId ?? '') + '/' + state.activeRelativePath} disabled={isBusy}
+                    save={(model) => void runAction(() => plugin.request('relay.updateContractConfig', {
+                      relayId: contract.id, relativePath: state.activeRelativePath ?? undefined, reviewer: { model }
+                    }))} />
+                ) : (
+                  <Select
+                    label="Reviewer Model"
+                    labelHidden
+                    value={contract.reviewer.model || DEFAULT_MODEL_VALUE}
+                    options={modelSelectOptions(state, contract.reviewer.harness, contract.reviewer.model)}
+                    disabled={isBusy}
+                    onChange={(value) =>
+                      void runAction(() =>
+                        plugin.request('relay.updateContractConfig', {
+                          relayId: contract.id,
+                          relativePath: state.activeRelativePath ?? undefined,
+                          reviewer: { model: value === DEFAULT_MODEL_VALUE ? '' : value }
+                        })
+                      )
+                    }
+                  />
+                )}
                 <Row gap="xs">
                   <Select
                     label="Reviewer Effort"
                     labelHidden
-                    value={contract.reviewer.effort}
+                    value={contract.reviewer.harness === 'openrouter' ? 'default' : contract.reviewer.effort}
                     options={[...EFFORT_OPTIONS]}
-                    disabled={isBusy}
+                    disabled={isBusy || contract.reviewer.harness === 'openrouter'}
                     onChange={(value) =>
                       void runAction(() =>
                         plugin.request('relay.updateContractConfig', {
@@ -608,7 +655,7 @@ export default function AgentRelayPanel() {
                     labelHidden
                     value={contract.reviewMode}
                     options={[...MODE_OPTIONS]}
-                    disabled={isBusy}
+                    disabled={isBusy || contract.reviewer.harness === 'openrouter'}
                     onChange={(value) =>
                       void runAction(() =>
                         plugin.request('relay.updateContractConfig', {
@@ -659,7 +706,7 @@ export default function AgentRelayPanel() {
               <Text size="xs" muted>
                 {`Installed CLIs: ${
                   state.harnesses
-                    .filter((h) => h.installed && h.id !== 'custom')
+                    .filter((h) => h.installed && h.id !== 'custom' && h.id !== 'openrouter')
                     .map((h) => h.id)
                     .join(', ') || 'none detected'
                 }`}

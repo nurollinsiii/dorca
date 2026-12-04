@@ -7,6 +7,7 @@ import {
   buildHeadlessInvocation,
   buildInteractiveLaunchPlan,
   buildTurnPromptFileContent,
+  discoverModelsForHarness,
   parseAgyModelsOutput,
   parseReviewVerdictOutput,
   resolveWindowsCmdShim
@@ -225,6 +226,9 @@ test('parses agy models, resolves Windows npm .cmd shims, and builds multi-harne
     })
     assert.ok('args' in agyHeadless === false || true)
 
+    if (process.platform !== 'win32') {
+      writeFileSync(path.join(tmp, 'gemini'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    }
     const geminiHeadless = buildHeadlessInvocation({
       harness: 'gemini',
       model: 'gemini-2.5-pro',
@@ -303,6 +307,83 @@ test('parses agy models, resolves Windows npm .cmd shims, and builds multi-harne
       }),
       { model: 'gemini-3.8-flash-medium', effort: 'medium' }
     )
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Claude Code offers pinned versions and passes the exact selection to both launch modes', async () => {
+  const ids = ['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-haiku-5-5']
+  const catalog = await discoverModelsForHarness('claude')
+  const home = mkdtempSync(path.join(tmpdir(), 'relay-claude-models-'))
+  try {
+    writeFileSync(path.join(home, process.platform === 'win32' ? 'claude.exe' : 'claude'), '')
+    for (const model of ids) {
+      assert.ok(catalog.some((entry) => entry.id === model))
+      const config = {
+        harness: 'claude' as const, model, effort: 'high' as const,
+        turnFileRelPath: '.orca/relay/claude-model-check.turn.md'
+      }
+      const headless = buildHeadlessInvocation({ ...config, role: 'plan', env: { PATH: home, PATHEXT: '.EXE' } })
+      if ('error' in headless) assert.fail(headless.error)
+      assert.equal(headless.args[headless.args.indexOf('--model') + 1], model)
+      const interactive = buildInteractiveLaunchPlan({ ...config, role: 'implement', worktreeSelector: 'id:ws-1' })
+      assert.equal(interactive.cliArgs[interactive.cliArgs.indexOf('--model') + 1], model)
+    }
+    assert.match(catalog.find((entry) => entry.id === 'fable')?.label ?? '', /alias/i)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Codex suggestions use the visible entries in its local model catalog', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'relay-codex-models-'))
+  try {
+    const cache = path.join(home, 'models_cache.json')
+    const env = { CODEX_HOME: home }
+    assert.deepEqual(await discoverModelsForHarness('codex', undefined, env), [])
+    writeFileSync(cache, JSON.stringify({ models: [
+      { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2 Astra', visibility: 'list' },
+      { slug: 'hidden-model', display_name: 'Internal', visibility: 'hide' },
+      { slug: 'invalid model slug', visibility: 'list' },
+      { slug: 'gpt-6.2-astra', display_name: 'Duplicate', visibility: 'list' },
+      { slug: 'gpt-6.2-sol', visibility: 'list' }
+    ] }))
+    assert.deepEqual(await discoverModelsForHarness('codex', undefined, env), [
+      { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' },
+      { id: 'gpt-6.2-sol', label: 'gpt-6.2-sol' }
+    ])
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('applies Codex reasoning effort with the default model in both launch modes', () => {
+  const config = {
+    harness: 'codex' as const,
+    model: '',
+    effort: 'high' as const,
+    role: 'implement' as const,
+    turnFileRelPath: '.orca/relay/effort-check.turn.md'
+  }
+  const launch = { ...config, worktreeSelector: 'id:ws-1' }
+  const interactive = buildInteractiveLaunchPlan(launch)
+  assert.equal(interactive.cliArgs.includes('--model'), false)
+  assert.equal(interactive.cliArgs.includes('--effort'), false)
+  assert.deepEqual(interactive.hookCommandFlags, ['-c', 'model_reasoning_effort=high'])
+  assert.deepEqual(buildInteractiveLaunchPlan({ ...launch, effort: 'default' }).hookCommandFlags, [])
+
+  const explicit = buildInteractiveLaunchPlan({ ...launch, model: 'gpt-6.2-astra' })
+  assert.deepEqual(explicit.cliArgs.slice(-4), ['--model', 'gpt-6.2-astra', '--effort', 'high'])
+  assert.deepEqual(explicit.hookCommandFlags, [])
+
+  const tmp = mkdtempSync(path.join(tmpdir(), 'relay-codex-effort-'))
+  try {
+    writeFileSync(path.join(tmp, process.platform === 'win32' ? 'codex.exe' : 'codex'), '')
+    const headless = buildHeadlessInvocation({ ...config, env: { PATH: tmp, PATHEXT: '.EXE' } })
+    if ('error' in headless) assert.fail(headless.error)
+    assert.equal(headless.args.includes('--model'), false)
+    assert.deepEqual(headless.args.slice(-2), ['-c', 'model_reasoning_effort=high'])
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

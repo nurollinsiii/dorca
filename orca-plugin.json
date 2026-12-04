@@ -1,15 +1,15 @@
 {
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
-  "id": "agent-relay",
-  "name": "Agent Relay",
-  "version": "0.1.0",
+  "id": "dorca",
+  "name": "Dorca",
+  "version": "0.2.0",
   "author": {
-    "name": "Carlos Manuel Díaz",
-    "url": "https://github.com/CarlosManuelDiaz"
+    "name": "nurollinsiii",
+    "url": "https://github.com/nurollinsiii"
   },
-  "repository": "https://github.com/CarlosManuelDiaz/agent-relay",
-  "description": "Clean sequential handoff loop for coding agents using Git and short .relay.md contracts: Plan with edge cases, Implement in a clean session, Read-Only Review with Scope Drift detection and structured counterexamples, optional Auto-Review on Done, capped 1-click Fix, and Human Gate with Commit Handoff.",
+  "repository": "https://github.com/nurollinsiii/dorca",
+  "description": "Plan, implement, and review changes with separate coding agents. Use .relay.md contracts to approve plans, verify changes, and send review findings back to planning.",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
@@ -21,14 +21,14 @@
     "customEditors": [
       {
         "id": "relay-contract",
-        "title": "Agent Relay",
+        "title": "Dorca",
         "extensions": [".relay.md"],
         "priority": "default",
         "entry": "src/editor/index.html"
       },
       {
         "id": "relay-markdown",
-        "title": "Agent Relay",
+        "title": "Dorca",
         "extensions": [".md"],
         "priority": "option",
         "entry": "src/editor/index.html"
@@ -45,7 +45,7 @@
     "panels": [
       {
         "id": "agent-relay",
-        "title": "Agent Relay",
+        "title": "Dorca",
         "icon": "agent",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -54,32 +54,32 @@
     "commands": [
       {
         "id": "agentRelay.openPanel",
-        "title": "Agent Relay: Focus Pipeline Panel",
+        "title": "Dorca: Focus Pipeline Panel",
         "when": "global"
       },
       {
         "id": "agentRelay.newContract",
-        "title": "Agent Relay: Create Relay Contract (.relay.md)",
+        "title": "Dorca: Create Relay Contract (.relay.md)",
         "when": "workspace"
       },
       {
         "id": "agentRelay.runImplement",
-        "title": "Agent Relay: Run Implement Phase",
+        "title": "Dorca: Run Implement Phase",
         "when": "workspace"
       },
       {
         "id": "agentRelay.runReview",
-        "title": "Agent Relay: Run Read-Only Review",
+        "title": "Dorca: Run Read-Only Review",
         "when": "workspace"
       },
       {
         "id": "agentRelay.fixCounterexample",
-        "title": "Agent Relay: Convert Counterexample & Fix",
+        "title": "Dorca: Convert Counterexample & Fix",
         "when": "workspace"
       },
       {
         "id": "agentRelay.accept",
-        "title": "Agent Relay: Accept Relay Contract",
+        "title": "Dorca: Accept Relay Contract",
         "when": "workspace"
       }
     ],
@@ -97,18 +97,25 @@
         "text": "Relay: Idle",
         "icon": "agent",
         "tone": "neutral",
-        "tooltip": "Agent Relay: Active contract phase",
+        "tooltip": "Dorca: Active contract phase",
         "command": "agentRelay.openPanel"
       }
     ],
     "settings": [
+      {
+        "key": "defaultSequentialPlanning",
+        "title": "Sequential Planning for new contracts",
+        "description": "Start new Relay contracts with the three-agent planning workflow. Save your preferred agents from the contract editor.",
+        "type": "boolean",
+        "default": true
+      },
       {
         "key": "defaultImplementerHarness",
         "title": "Default Implementer Harness",
         "description": "Agent CLI used for clean Implement and Fix turns.",
         "type": "string",
         "default": "antigravity",
-        "enum": ["antigravity", "claude", "codex", "gemini", "cursor", "opencode", "custom"],
+        "enum": ["antigravity", "claude", "codex", "gemini", "cursor", "opencode", "openrouter", "custom"],
         "enumLabels": [
           "Antigravity (agy)",
           "Claude Code",
@@ -116,6 +123,7 @@
           "Gemini CLI",
           "Cursor CLI",
           "OpenCode",
+          "OpenRouter",
           "Custom CLI"
         ]
       },
@@ -142,7 +150,7 @@
         "description": "Agent CLI used for Read-Only Review turns.",
         "type": "string",
         "default": "antigravity",
-        "enum": ["antigravity", "claude", "codex", "gemini", "cursor", "opencode", "custom"],
+        "enum": ["antigravity", "claude", "codex", "gemini", "cursor", "opencode", "openrouter", "custom"],
         "enumLabels": [
           "Antigravity (agy)",
           "Claude Code",
@@ -150,6 +158,7 @@
           "Gemini CLI",
           "Cursor CLI",
           "OpenCode",
+          "OpenRouter",
           "Custom CLI"
         ]
       },
@@ -205,6 +214,34 @@
         "enumLabels": ["0 (no auto-fix rounds)", "1 (recommended)", "2"]
       },
       {
+        "key": "approvedGitCommonDir",
+        "title": "Main Git directory for linked worktrees",
+        "description": "Optional absolute path to the main repository Git directory. Mounted read-only for Git evidence collection only.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "testDockerExecutable",
+        "title": "Docker CLI for isolated tests",
+        "description": "Absolute path to a trusted local Docker CLI executable outside the workspace.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "testImageId",
+        "title": "Local Linux test image",
+        "description": "Local Docker image ID in sha256:<64 lowercase hex> form. Prepare the image with the project test dependencies.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "approvedTestCommand",
+        "title": "Approved verification command",
+        "description": "Only this command can run, inside the isolated test container.",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "customCommandTemplate",
         "title": "Custom CLI Command Template",
         "description": "Command template for the 'custom' harness. Placeholders: {promptFile}, {model}, {effort}, {mode}.",
@@ -216,6 +253,7 @@
   },
   "capabilities": [
     { "kind": "storage:own" },
+    { "kind": "secrets:own" },
     { "kind": "settings:own" },
     { "kind": "workspace:read" },
     { "kind": "workspace:write" },
@@ -224,23 +262,5 @@
     { "kind": "terminal:read" },
     { "kind": "notifications:show" }
   ],
-  "icon": "assets/agent-relay-icon.png",
-  "cover": {
-    "path": "assets/agent-relay-cover.png",
-    "alt": "Agent Relay — Git and .relay.md sequential handoff loop for Plan, Implement, Read-Only Review, Fix, and Human Gate."
-  },
-  "screenshots": [
-    {
-      "path": "assets/agent-relay-showcase-dark.png",
-      "alt": "Agent Relay Custom Contract Editor and Sidebar Panel running in Orca dark mode with cross-model Implementer and Reviewer routing.",
-      "caption": "Custom .relay.md Contract Editor + Live Sidebar Pipeline Panel with Cross-Model Implementer/Reviewer Routing.",
-      "theme": "dark"
-    },
-    {
-      "path": "assets/agent-relay-editor-dark.png",
-      "alt": "Agent Relay visual .relay.md editor showing Auto-Review toggle, Implementer and Reviewer routing, Goal, Scope, and Edge Cases.",
-      "caption": "Visual .relay.md Contract Editor — Dual-Agent Configuration, Goal, Scope & Edge Cases.",
-      "theme": "dark"
-    }
-  ]
+  "icon": "assets/agent-relay-icon.png"
 }

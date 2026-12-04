@@ -11,11 +11,27 @@ export type HarnessId =
   | 'gemini'
   | 'cursor'
   | 'opencode'
+  | 'openrouter'
   | 'custom'
 
 export type EffortLevel = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type ExecutionMode = 'interactive' | 'headless'
 export type MaxFixRounds = 0 | 1 | 2
+
+export const CREDENTIAL_PATH_NAMES = [
+  '.env', '.envrc', '.npmrc', '.git-credentials', '.netrc', '_netrc', '.pypirc',
+  '.aws', '.docker', '.gnupg', '.kube', '.ssh'
+] as const
+
+export function isCredentialPathEntry(entry: string): boolean {
+  const name = entry.toLowerCase()
+  return name.startsWith('.env.') || CREDENTIAL_PATH_NAMES.some((privateName) => privateName === name)
+}
+
+export function supportsReadOnlyReview(harness: HarnessId): boolean {
+  return harness === 'antigravity' || harness === 'claude' || harness === 'codex' ||
+    harness === 'gemini' || harness === 'openrouter'
+}
 
 const ANSI_ESCAPE_REGEX =
   // eslint-disable-next-line no-control-regex
@@ -43,6 +59,7 @@ const ALLOWED_HARNESSES = new Set<HarnessId>([
   'gemini',
   'cursor',
   'opencode',
+  'openrouter',
   'custom'
 ])
 
@@ -55,6 +72,7 @@ const ALLOWED_EFFORTS = new Set<EffortLevel>([
   'max'
 ])
 
+const OPENROUTER_MODEL_REGEX = /^(?:~?[a-z0-9][a-z0-9._-]*|@preset)\/[a-z0-9][a-z0-9._:/+@-]*$/i
 const SAFE_MODEL_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/
 const SAFE_RELAY_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/
 const SHELL_META_REGEX = /[;&|`$<>\\!\r\n\0]/
@@ -148,9 +166,13 @@ export function validateHarnessId(raw: unknown, fallback: HarnessId = 'antigravi
 /**
  * Validates a model ID string (returns empty string when unset or invalid).
  */
-export function validateModelId(raw: unknown): string {
+export function validateModelId(raw: unknown, harness?: HarnessId): string {
   if (typeof raw !== 'string') return ''
   const trimmed = raw.trim()
+  if (harness === 'openrouter') {
+    // OpenRouter accepts author/model, ~author/alias, :variants and @preset/name.
+    return trimmed.length <= 256 && OPENROUTER_MODEL_REGEX.test(trimmed) ? trimmed : ''
+  }
   if (!trimmed || !SAFE_MODEL_REGEX.test(trimmed)) {
     return ''
   }
@@ -193,7 +215,7 @@ export function reconcileModelAndEffort(options: {
 }): { model: string; effort: EffortLevel } {
   const modelProvided = options.nextModel !== undefined
   const effortProvided = options.nextEffort !== undefined
-  let model = modelProvided ? validateModelId(options.nextModel) : options.currentModel
+  let model = modelProvided ? validateModelId(options.nextModel, options.harness) : options.currentModel
   let effort = effortProvided
     ? validateEffortLevel(options.nextEffort, options.currentEffort)
     : options.currentEffort
@@ -229,7 +251,8 @@ export function reconcileModelAndEffort(options: {
 /**
  * Validates an execution mode (`interactive` or `headless`).
  */
-export function validateExecutionMode(raw: unknown, fallback: ExecutionMode = 'interactive'): ExecutionMode {
+export function validateExecutionMode(raw: unknown, fallback: ExecutionMode = 'interactive', harness?: HarnessId): ExecutionMode {
+  if (harness === 'openrouter') return 'headless'
   const candidate = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
   if (candidate === 'interactive' || candidate === 'headless') {
     return candidate

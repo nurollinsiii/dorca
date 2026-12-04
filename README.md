@@ -1,39 +1,43 @@
-# Agent Relay (`agent-relay`)
+# Dorca
 
-![Agent Relay — Git + .relay.md Sequential Agent Handoff](./assets/agent-relay-cover.png)
+Dorca is maintained from Carlos Manuel Díaz’s [Agent Relay](https://github.com/CarlosManuelDiaz/agent-relay).
+
+![Dorca — Git + .relay.md Sequential Agent Handoff](./assets/agent-relay-cover.png)
 
 Clean sequential handoff loop for **Orca ADE** using **Git + short `.relay.md` contracts** as the sole shared state — no bloated chat transcripts, no permission-loss loops, independent Implementer vs. Reviewer model routing, and strict Human Gate control.
 
-📖 **New to Agent Relay?** Read the **[Step-by-Step User Guide](./docs/USER_GUIDE.md)** for a complete walkthrough from creating your first `.relay.md` contract to **Auto-Review**, **Scope Drift**, **Counterexample Fix**, and **Commit Handoff**.
+📖 **New to Dorca?** Read the **[Step-by-Step User Guide](./docs/USER_GUIDE.md)** for a complete walkthrough from creating your first `.relay.md` contract to **Auto-Review**, **Scope Drift**, **Counterexample Fix**, and **Commit Handoff**.
 
 | Field | Value |
 | --- | --- |
-| Plugin ID | `agent-relay` |
-| Version | `0.1.0` |
+| Plugin ID | `dorca` |
+| Version | `0.2.0` |
 | Orca Requirement | `>=1.4.248` |
 | Execution | `trusted-worker` (`pluginApi: 1`) |
 | UI Modes | Declarative sidebar panel (`components`) + Visual `.relay.md` Custom Editor (`frame`) |
-| Capabilities | `storage:own`, `settings:own`, `workspace:read`, `workspace:write`, `agent:read`, `agent:launch`, `terminal:read`, `notifications:show` |
+| Capabilities | `storage:own`, `secrets:own`, `settings:own`, `workspace:read`, `workspace:write`, `agent:read`, `agent:launch`, `terminal:read`, `notifications:show` |
 
 ---
 
 ## Preview
 
+The screenshots below are from the original Agent Relay by Carlos Manuel Díaz.
+
 ### Custom Editor + Sidebar Pipeline Panel
 
-![Agent Relay Custom Editor and Sidebar Panel](./assets/agent-relay-showcase-dark.png)
+![Dorca Custom Editor and Sidebar Panel](./assets/agent-relay-showcase-dark.png)
 
 ### Visual `.relay.md` Contract Editor
 
 Edit `.relay.md` files as structured interactive cards — or switch back to source Markdown anytime without losing custom sections or line endings. Plain `.md` files are left untouched unless you explicitly click **Initialize as Relay Contract**.
 
-![Agent Relay Custom Contract Editor](./assets/agent-relay-editor-dark.png)
+![Dorca Custom Contract Editor](./assets/agent-relay-editor-dark.png)
 
 ### Sidebar Panel Controls
 
 Control contracts, advance phases, swap Implementer/Reviewer harnesses, models, reasoning efforts, execution modes (`Interactive Tab` or `Headless JSON`), test commands, and **Auto-Review** directly from Orca's right sidebar.
 
-![Agent Relay Sidebar Panel](./assets/agent-relay-panel-dark.png)
+![Dorca Sidebar Panel](./assets/agent-relay-panel-dark.png)
 
 ---
 
@@ -58,7 +62,7 @@ Control contracts, advance phases, swap Implementer/Reviewer harnesses, models, 
 
 ### Supported Agent CLIs
 
-Agent Relay discovers installed binaries on `PATH` and resolves Windows `.cmd` shims safely:
+Dorca discovers installed binaries on `PATH` and resolves Windows `.cmd` shims safely:
 
 - **Antigravity (`agy`)** — Dynamically parses `agy models` (with automatic `--model` / `--effort` reconciliation so suffixed slugs like `gemini-3.8-flash-low` never conflict).
 - **Gemini CLI (`gemini`)**
@@ -67,6 +71,16 @@ Agent Relay discovers installed binaries on `PATH` and resolves Windows `.cmd` s
 - **Cursor CLI (`cursor`)**
 - **OpenCode (`opencode`)**
 - **Custom CLI** — Configurable template (`{promptFile}`, `{model}`, `{effort}`, `{mode}`).
+
+Read-only review is available with Antigravity, Claude Code, Codex, Gemini CLI, and OpenRouter.
+
+### OpenRouter
+
+Open **OpenRouter key and usage** in the Relay sidebar and save your API key. Orca stores the key in its encrypted secret store. Under **Agents & Modes**, choose **OpenRouter** for either role, then select **Browse models** to choose from the key’s catalog, or enter an ID and select **Save model**. You can change each role independently between turns. Fix uses the implementer’s current model.
+
+OpenRouter turns run in the worker and continue if you close the panel. Use **Cancel** to stop an active turn. Implement and Fix send the turn instructions and requested workspace text files to the selected model and apply its edits. Review sends the contract, diff, and isolated test results. **Refresh usage** shows spending across the entire key, including the current UTC month and the key’s monthly limit when configured. [OpenRouter model catalog](https://openrouter.ai/models) · [OpenRouter key usage](https://openrouter.ai/docs/api_reference/limits)
+
+Use Dorca with trusted workspaces and contracts. Review the source files and verification output your project makes available to your selected model before running a turn.
 
 ### Allowlisted Test Runners
 
@@ -85,7 +99,7 @@ Shell metacharacters (`;`, `&`, `|`, `` ` ``, `$()`, newlines, etc.) and unsafe 
 ### Option 1: Install from GitHub / Catalog
 
 ```bash
-orca plugin install CarlosManuelDiaz/agent-relay
+orca plugin install nurollinsiii/dorca@v0.2.0
 ```
 
 Or install inside **Orca ADE → Settings → Plugins**.
@@ -93,9 +107,9 @@ Or install inside **Orca ADE → Settings → Plugins**.
 ### Option 2: Load Locally (Development)
 
 ```bash
-orca plugin validate ./agent-relay --json
-orca plugin inspect ./agent-relay --json
-orca plugin dev load ./agent-relay --approve <fingerprint-from-inspect>
+orca plugin validate ./dorca --json
+orca plugin inspect ./dorca --json
+orca plugin dev load ./dorca --approve <fingerprint-from-inspect>
 ```
 
 ---
@@ -104,12 +118,12 @@ orca plugin dev load ./agent-relay --approve <fingerprint-from-inspect>
 
 ### Contributed Commands
 
-- `agentRelay.openPanel` — **Agent Relay: Focus Pipeline Panel**
-- `agentRelay.newContract` — **Agent Relay: Create Relay Contract (.relay.md)**
-- `agentRelay.runImplement` — **Agent Relay: Run Implement Phase**
-- `agentRelay.runReview` — **Agent Relay: Run Read-Only Review**
-- `agentRelay.fixCounterexample` — **Agent Relay: Convert Counterexample & Fix**
-- `agentRelay.accept` — **Agent Relay: Accept Relay Contract**
+- `agentRelay.openPanel` — **Dorca: Focus Pipeline Panel**
+- `agentRelay.newContract` — **Dorca: Create Relay Contract (.relay.md)**
+- `agentRelay.runImplement` — **Dorca: Run Implement Phase**
+- `agentRelay.runReview` — **Dorca: Run Read-Only Review**
+- `agentRelay.fixCounterexample` — **Dorca: Convert Counterexample & Fix**
+- `agentRelay.accept` — **Dorca: Accept Relay Contract**
 
 ### Plugin Settings
 
@@ -123,9 +137,17 @@ orca plugin dev load ./agent-relay --approve <fingerprint-from-inspect>
 
 ---
 
+## Local fork setup
+
+Contract I/O uses an isolated Python 3.9+ interpreter to open directories without following links. On Windows the default is a per-user Python 3.13 installation. Set the host environment variable `AGENT_RELAY_PYTHON` to the absolute path of a trusted Python installation if yours is elsewhere. Linux and macOS default to `/usr/bin/python3`.
+
+Before running tests or Review, set **Docker CLI for isolated tests**, **Local Linux test image** (the full local `sha256:` image ID), and **Approved verification command** in the plugin settings. Prepare a trusted image containing Git, the toolchain, and test dependencies beforehand. Git evidence is collected inside isolated containers as well. For linked worktrees, set **Main Git directory for linked worktrees** to the main checkout’s absolute `.git` directory. The extra read-only mount is used only for Git evidence. Docker Desktop must be in Linux container mode on Windows. Relay uses the local Docker engine, with a read-only workspace, no network, an unprivileged user, and writable temporary space under `/tmp`. Tools that write caches or test results should direct them there. Verification fails closed when the policy or engine is unavailable. Implement and Fix delegate test execution to this runner.
+
+To run the optional live isolation smoke test, set `AGENT_RELAY_SMOKE_DOCKER` and `AGENT_RELAY_SMOKE_IMAGE` in your shell to the trusted Docker executable and a prepared local Linux Node image ID, then run `orca plugin test .`. The fixture verifies the container user, lack of external network interfaces, read-only source, and writable temporary files. The standalone command does not load the plugin.
+
 ## Quick Start
 
-1. Open the **Agent Relay** panel in Orca's right sidebar and create a contract with **`+ New .relay.md`** (or initialize any `.md` file explicitly via the editor).
+1. Open the **Dorca** panel in Orca's right sidebar and create a contract with **`+ New .relay.md`** (or initialize any `.md` file explicitly via the editor).
 2. Fill in **`## Goal`**, target files under **`## Scope`**, and at least **1 real edge case** under **`## Edge Cases`**.
 3. Pick your **Implementer** and **Reviewer** harnesses/models inline (plus optional **Auto-Review when Implement finishes**).
 4. Run **`Implement` → `Review` → `Convert & Fix`** (if a counterexample is found) → **`Accept`** to clean up `.orca/relay/*.turn.md` and copy your **Commit Handoff** message.
@@ -154,6 +176,8 @@ orca plugin dev load ./agent-relay --approve <fingerprint-from-inspect>
 
 ## Development & Verification
 
+The Relay contract’s `npm test` command delegates to `orca plugin test .`. The isolated test image needs Node.js, npm, the Orca CLI, and the Python interpreter used by the workspace file broker.
+
 ```sh
 orca plugin types .
 orca plugin test .
@@ -167,5 +191,5 @@ orca plugin inspect .
 ## Support & Bug Reports
 
 - **User Guide:** [docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
-- **Open an Issue:** [CarlosManuelDiaz/agent-relay/issues](https://github.com/CarlosManuelDiaz/agent-relay/issues/new/choose)
-- **Diagnostics:** Run `orca plugin logs carlosmanueldiaz.agent-relay` (or `local.agent-relay` during local dev) and attach sanitized output without secrets or tokens.
+- **Open an Issue:** [nurollinsiii/dorca/issues](https://github.com/nurollinsiii/dorca/issues/new/choose)
+- **Diagnostics:** Run `orca plugin logs nurollinsiii.dorca` (or `local.dorca` during local dev) and attach sanitized output without secrets or tokens.

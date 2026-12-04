@@ -1,7 +1,8 @@
 ---
 relayVersion: 1
-id: relay-contract-1
-title: Untitled Relay Contract
+relayTemplate: 1
+id: relay-template
+title: New Relay Task
 phase: plan
 fixRound: 0
 maxFixRounds: 1
@@ -16,20 +17,25 @@ reviewer:
   harness: antigravity
   model: gemini-4-hydrogen-high
   effort: high
-updatedAt: 2026-11-15T00:00:00.000Z
+planning:
+  drafterHarness: claude
+  drafterModel: fable
+  drafterEffort: xhigh
+  criticHarness: antigravity
+  criticModel: gemini-4-neon-high
+  criticEffort: high
+  synthesizerHarness: codex
+  synthesizerModel: gpt-6.2-astra
+  synthesizerEffort: max
 ---
 
-# Untitled Relay Contract
+# New Relay Task
 
 ## Goal
-Describe the exact objective of this change in 1-3 clear sentences.
 
 ## Scope
-- Target files or modules in scope
-- Explicit non-goals / constraints
 
 ## Edge Cases
-- [ ] Describe at least 1 plausible edge case or failure mode that tests must catch.
 
 ## Verification
 - Command: `npm test`

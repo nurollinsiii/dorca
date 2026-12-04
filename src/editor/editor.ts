@@ -2,17 +2,36 @@ import type { EditorSession } from 'orca/frame'
 import type { HarnessInfo, ModelOption } from '../harnesses'
 import type { RelayCommandResult, RelayPluginState } from '../protocol'
 import {
+  DEFAULT_PLANNING,
+  PLANNING_HARNESSES,
+  PLANNING_DEFAULTS_KEY,
+  PLANNING_SLOTS,
+  getPlanningSteps,
+  canReplanWithFindings,
+  readReplanFindings,
+  planningBrief,
+  planningConfigFields,
+  type PlanningAgent,
+  type PlanningAgentConfig,
+  type PlanningProgress,
+  type PlanningSlot
+} from '../planning'
+import {
   buildSuggestedCommitMessage,
+  DEFAULT_GOAL_PLACEHOLDER,
   initializeRelayFromMarkdown,
   isRelayContractMarkdown,
+  isNewRelayTemplate,
   mergeRelayDocuments,
   parseRelayMarkdown,
   serializeRelayMarkdown,
   validateContractForImplement,
+  type HarnessRoleConfig,
   type RelayContract,
   type RelayPhase
 } from '../relay-format'
 import {
+  extractModelEffortSuffix,
   reconcileModelAndEffort,
   type EffortLevel,
   type ExecutionMode,
@@ -53,6 +72,9 @@ const state: EditorViewState = {
   pasteVerdictText: ''
 }
 
+let backgroundRelayId: string | null = null
+let planningFeedback = ''
+let newTemplateDraft = false
 let docSession: EditorSession<string> | null = null
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -112,7 +134,9 @@ async function callWorker<T>(name: string, input?: unknown): Promise<T> {
 
 async function refreshPluginState(): Promise<void> {
   try {
-    state.pluginState = await callWorker<RelayPluginState>('relay.getState')
+    state.pluginState = await callWorker<RelayPluginState>(
+      'relay.getState', state.contract ? { selectRelayId: state.contract.id } : undefined
+    )
   } catch {
     // Worker may still be starting or unavailable in offline tests
   }
@@ -121,8 +145,11 @@ async function refreshPluginState(): Promise<void> {
 
 async function runWorkerAction(
   method:
+    | 'relay.createContract'
     | 'relay.runTests'
     | 'relay.runImplement'
+    | 'relay.runPlanning'
+    | 'relay.approvePlan'
     | 'relay.runReview'
     | 'relay.captureVerdict'
     | 'relay.convertCounterexampleAndFix'
@@ -136,27 +163,37 @@ async function runWorkerAction(
   render()
 
   try {
-    if (docSession && !docSession.readOnly) {
+    if (method !== 'relay.createContract' && docSession && !docSession.readOnly) {
       await docSession.flush()
     }
-    const res = await callWorker<RelayCommandResult>(method, {
+    const background = method === 'relay.runPlanning' || (method === 'relay.runReview'
+      ? state.contract.reviewer.harness === 'openrouter'
+      : (method === 'relay.runImplement' || method === 'relay.convertCounterexampleAndFix') &&
+        state.contract.implementer.harness === 'openrouter')
+    const relativePath = state.pluginState?.activeContract?.id === state.contract.id
+      ? state.pluginState.activeRelativePath : null
+    const res = await callWorker<RelayCommandResult>(method, method === 'relay.createContract' ? {} : {
       relayId: state.contract.id,
-      relativePath:
-        state.pluginState?.activeContract?.id === state.contract.id
-          ? state.pluginState.activeRelativePath ?? undefined
-          : undefined,
+      ...(relativePath ? { relativePath } : {}),
       contract: state.contract,
+      background,
       rawMarkdown: state.rawText,
       ...extraPayload
     })
 
     state.pluginState = res.state
-    if (res.updatedMarkdown && docSession && !docSession.readOnly && res.updatedMarkdown !== state.rawText) {
+    backgroundRelayId = res.ok && background && res.state.busy ? state.contract.id : null
+    if (method !== 'relay.createContract' && res.updatedMarkdown && docSession && !docSession.readOnly &&
+        res.updatedMarkdown !== state.rawText) {
       applyRawDocument(res.updatedMarkdown)
       docSession.change(res.updatedMarkdown)
     }
     if (res.ok) {
       state.statusMessage = res.message
+      if (method === 'relay.runPlanning') {
+        newTemplateDraft = false
+        planningFeedback = ''
+      }
     } else {
       state.errorMessage = res.message
     }
@@ -168,8 +205,321 @@ async function runWorkerAction(
   }
 }
 
+const PLANNING_LABELS = { claude: 'Claude Code', antigravity: 'Antigravity', codex: 'Codex' } as const
+const SLOT_LABELS = { drafter: 'Draft and revise', critic: 'Corroborate and critique', synthesizer: 'Challenge and synthesize' } as const
+const PLANNING_EFFORTS: { value: EffortLevel; label: string }[] = [
+  { value: 'default', label: 'Default effort' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'Extra high' },
+  { value: 'max', label: 'Max' }
+]
+
+function planningAgentLabel(agent: PlanningAgent): string {
+  const effort = PLANNING_EFFORTS.find((item) => item.value === agent.effort)?.label ?? agent.effort
+  return `${PLANNING_LABELS[agent.harness]} · ${agent.model || 'Harness default'} · ${effort}`
+}
+
+function modelChoices(harness: HarnessId, models: readonly ModelOption[]) {
+  const groups = new Map<string, ModelOption & { modelIds: Partial<Record<EffortLevel, string>> }>()
+  for (const model of models) {
+    const effort = harness === 'antigravity' ? extractModelEffortSuffix(model.id) : null
+    const id = effort ? model.id.slice(0, -(effort.length + 1)) : model.id
+    let choice = groups.get(id)
+    if (!choice) {
+      const label = effort
+        ? (model.label === model.id ? id : model.label.replace(/\s+\((?:low|medium|high|xhigh|extra[- ]high|max)\)$/i, ''))
+        : model.label
+      choice = { id, label, modelIds: {} }
+      groups.set(id, choice)
+    }
+    choice.modelIds[effort ?? 'default'] = model.id
+  }
+  return groups
+}
+
+function buildPlanningAgentForm(slot: PlanningSlot, agent: PlanningAgentConfig, disabled: boolean): HTMLElement {
+  const label = SLOT_LABELS[slot]
+  function edit(next: PlanningAgentConfig, rerender = true) {
+    commitContractEdit((contract) => ({
+      ...contract,
+      planning: { ...contract.planning!, [slot]: next }
+    }), rerender)
+  }
+
+  let title: HTMLElement = el('strong', {}, label)
+  if (slot !== 'drafter') {
+    const enabled = el('input', { type: 'checkbox', checked: !agent.disabled, disabled, 'aria-label': `Include ${label.toLowerCase()} agent` })
+    enabled.onchange = () => {
+      const next = { ...agent }
+      if (enabled.checked) delete next.disabled
+      else next.disabled = true
+      edit(next)
+    }
+    title = el('label', { class: 'relay-planning-agent-title' }, enabled, title)
+  }
+  const fieldsDisabled = disabled || Boolean(agent.disabled)
+  const harness = el('select', { class: 'relay-select', 'aria-label': `${label} harness`, disabled: fieldsDisabled },
+    ...PLANNING_HARNESSES.map((value) => el('option', { value }, PLANNING_LABELS[value])))
+  harness.value = agent.harness
+  harness.onchange = () => edit({ ...agent, harness: harness.value as PlanningAgent['harness'], model: '' })
+
+  const { modelControl, effort } = buildModelFields(slot, label, agent, fieldsDisabled, (config) =>
+    edit({ ...agent, ...config }, false))
+  return el('div', { class: 'relay-field' }, title, harness, modelControl, effort)
+}
+
+function buildModelFields(
+  id: string,
+  label: string,
+  agent: HarnessRoleConfig,
+  disabled: boolean,
+  update: (config: Pick<HarnessRoleConfig, 'model' | 'effort'>) => void
+) {
+  const apiMode = agent.harness === 'openrouter'
+  const placeholder = apiMode ? 'Choose or enter an OpenRouter model' : 'Harness default'
+  const models = state.pluginState?.modelsByHarness[agent.harness] ?? []
+  let catalog = modelChoices(agent.harness, models)
+  function catalogChoice(modelId: string) {
+    const suffix = agent.harness === 'antigravity' ? extractModelEffortSuffix(modelId) : null
+    const choice = catalog.get(suffix ? modelId.slice(0, -(suffix.length + 1)) : modelId)
+    return suffix || choice?.modelIds.default === modelId ? choice : undefined
+  }
+
+  const model = el('input', {
+    class: 'relay-input', 'aria-label': `${label} model`, disabled,
+    type: 'text', placeholder
+  })
+  const effort = el('select', { class: 'relay-select', 'aria-label': `${label} effort`, disabled })
+  let selectedModel = agent.model
+  let selectedEffort = agent.harness === 'antigravity' ? extractModelEffortSuffix(agent.model) ?? agent.effort : agent.effort
+
+  function showSelection() {
+    const choice = catalogChoice(selectedModel)
+    const suffix = agent.harness === 'antigravity' ? extractModelEffortSuffix(selectedModel) : null
+    model.value = choice?.id ?? selectedModel
+    const options = suffix && !choice?.modelIds.default
+      ? PLANNING_EFFORTS.filter(({ value }) => value === selectedEffort || Boolean(choice?.modelIds[value]))
+      : PLANNING_EFFORTS
+    effort.replaceChildren(...options.map(({ value, label }) => el('option', { value }, label)))
+    effort.value = apiMode ? 'default' : selectedEffort
+    effort.disabled = disabled || apiMode || options.length === 1
+  }
+
+  function chooseModel(value: string, requestedEffort = selectedEffort) {
+    const choice = catalog.get(value.trim())
+    const nextModel = choice
+      ? choice.modelIds[requestedEffort] ?? choice.modelIds.default ?? choice.modelIds.high ?? Object.values(choice.modelIds)[0]!
+      : value
+    const reconciled = reconcileModelAndEffort({
+      harness: agent.harness, currentModel: selectedModel, currentEffort: requestedEffort, nextModel
+    })
+    selectedModel = reconciled.model
+    selectedEffort = reconciled.effort
+    showSelection()
+    // Keep the action under the pointer while the model input loses focus.
+    update(reconciled)
+  }
+  showSelection()
+  model.onchange = () => chooseModel(model.value)
+  effort.onchange = () => chooseModel(catalogChoice(selectedModel)?.id ?? selectedModel, effort.value as EffortLevel)
+
+  const menuId = `relay-models-${id}`
+  const toggle = el('button', {
+    class: 'relay-btn relay-model-toggle', type: 'button', disabled,
+    'aria-label': `${label} model choices`, 'aria-expanded': 'false', 'aria-controls': menuId
+  }, '▾')
+  const menu = el('div', {
+    class: 'relay-model-menu', id: menuId, hidden: true, role: 'group',
+    'aria-label': `${label} available models`
+  })
+  const modelControl = el('div', { class: 'relay-model-control' }, model, toggle, menu)
+  function setMenuOpen(open: boolean) {
+    menu.hidden = !open
+    toggle.setAttribute('aria-expanded', String(open))
+  }
+  function populateChoices() {
+    menu.replaceChildren()
+    return [{ id: '', label: apiMode ? 'Clear model' : 'Harness default' }, ...catalog.values()].map((option) => {
+      const choice = el('button', { class: 'relay-model-option', type: 'button' },
+        option.label, option.id && option.id !== option.label ? el('small', {}, option.id) : null)
+      choice.onclick = () => {
+        chooseModel(option.id)
+        setMenuOpen(false)
+        toggle.focus()
+      }
+      menu.append(choice)
+      return { option, choice }
+    })
+  }
+  let choices = populateChoices()
+  let requestedCatalog = false
+  const catalogStatus = el('div', { class: 'relay-model-status relay-meta', role: 'status' })
+  async function loadCatalog() {
+    requestedCatalog = true
+    catalogStatus.textContent = 'Loading models…'
+    menu.append(catalogStatus)
+    try {
+      const result = await callWorker<{ models: ModelOption[] }>('relay.discoverModels', { harness: agent.harness })
+      catalog = modelChoices(agent.harness, result.models)
+      choices = populateChoices()
+      if (result.models.length) {
+        if (document.activeElement === model) filterChoices()
+        return
+      }
+      catalogStatus.textContent = 'No models listed. You can type a model ID.'
+    } catch {
+      catalogStatus.textContent = 'Model catalog unavailable. You can type a model ID.'
+    }
+    requestedCatalog = false
+    menu.append(catalogStatus)
+  }
+  function filterChoices() {
+    const query = model.value.trim().toLowerCase()
+    for (const { option, choice } of choices) {
+      choice.hidden = !option.id.toLowerCase().includes(query) && !option.label.toLowerCase().includes(query)
+    }
+    setMenuOpen(choices.some(({ choice }) => !choice.hidden))
+  }
+  model.oninput = filterChoices
+  toggle.onclick = () => {
+    const open = menu.hidden
+    if (open) {
+      for (const { choice } of choices) choice.hidden = false
+      if (!requestedCatalog && (apiMode || agent.harness === 'codex' || !catalog.size && agent.harness === 'claude')) {
+        void loadCatalog()
+      }
+    }
+    setMenuOpen(open)
+  }
+  modelControl.onfocusout = (event) => {
+    if (!(event.relatedTarget instanceof Node) || !modelControl.contains(event.relatedTarget)) setMenuOpen(false)
+  }
+  modelControl.onkeydown = (event) => {
+    if (event.key === 'Escape' && !menu.hidden) {
+      event.preventDefault()
+      event.stopPropagation()
+      setMenuOpen(false)
+      toggle.focus()
+    }
+  }
+  return { modelControl, effort }
+}
+
+async function savePlanningDefaults(): Promise<void> {
+  if (!state.contract?.planning || !window.orca?.storage) return
+  try {
+    await window.orca.storage.set(PLANNING_DEFAULTS_KEY, planningConfigFields(state.contract.planning))
+    state.errorMessage = null
+    state.statusMessage = 'Saved these planning agents for new contracts.'
+  } catch (err) {
+    state.errorMessage = err instanceof Error ? err.message : String(err)
+  }
+  render()
+}
+
+function buildPlanningCard(
+  contract: RelayContract,
+  progress: PlanningProgress | undefined,
+  disabled: boolean,
+  canDisable: boolean
+): HTMLElement {
+  const card = el('section', { class: 'relay-card', 'aria-label': 'Sequential Planning' },
+    el('strong', {}, 'Sequential Planning'))
+  if (!contract.planning) {
+    const enable = el('button', { class: 'relay-btn', disabled }, 'Set up Sequential Planning')
+    enable.onclick = () => commitContractEdit((current) => ({ ...current, planning: DEFAULT_PLANNING }))
+    card.append(
+      el('div', {}, 'Have Claude Code, Antigravity, and Codex draft, challenge, and refine your plan before you approve it.'),
+      el('div', { class: 'relay-actions' }, enable))
+    return card
+  }
+
+  const status = progress?.status
+  const complete = status === 'ready' || status === 'approved'
+  const turns = getPlanningSteps(contract.planning).length
+  const latest = progress?.contributions.at(-1)
+  const findings = readReplanFindings(contract)
+  if (contract.phase === 'plan' && findings) {
+    card.append(el('details', {}, el('summary', {}, 'Findings from the previous implementation'),
+      el('pre', { class: 'relay-plan-text' }, findings)))
+  }
+  if (status === 'approved' || status === 'ready') {
+    const text = status === 'approved' ? contract.approvedPlan?.text : latest?.notes
+    card.append(
+      el('strong', {}, status === 'approved' ? 'Approved plan' : 'Proposed plan'),
+      el('pre', { class: 'relay-plan-text' }, text ?? ''))
+  } else {
+    const agent = progress?.currentAgent
+    const turn = (progress?.contributions.length ?? 0) + 1
+    const description = status === 'running' && agent
+      ? `Running turn ${turn} of ${progress!.totalTurns} · ${planningAgentLabel(agent)}`
+      : status === 'paused' && agent
+        ? `Paused at turn ${turn} of ${progress!.totalTurns} · ${planningAgentLabel(agent)}`
+        : turns === 1 ? '1 read-only turn. The drafter prepares a plan for approval.'
+          : `${turns} read-only turns. Each agent sees the earlier findings.`
+    card.append(el('div', { role: 'status' }, description))
+    if (progress?.error) card.append(el('div', { class: 'relay-banner error' }, progress.error))
+  }
+  if (status !== 'approved') {
+    const settings = el('details', { open: !progress },
+      el('summary', {}, 'Planning agents'),
+      el('div', { class: 'relay-planning-agents' },
+        ...PLANNING_SLOTS.map((slot) => buildPlanningAgentForm(slot, contract.planning![slot], disabled))))
+    const saveDefaults = el('button', { class: 'relay-btn small', disabled }, 'Save Planning Defaults')
+    saveDefaults.onclick = () => void savePlanningDefaults()
+    settings.append(el('div', { class: 'relay-actions relay-planning-defaults' }, saveDefaults))
+    card.append(settings)
+  }
+
+  if (status === 'ready') {
+    const approve = el('button', { class: 'relay-btn primary', disabled }, 'Approve Plan')
+    approve.onclick = () => void runWorkerAction('relay.approvePlan')
+    const feedback = el('textarea', { class: 'relay-textarea', 'aria-label': 'Refinement feedback',
+      placeholder: 'What should the agents revise or verify?', disabled })
+    feedback.value = planningFeedback
+    const refine = el('button', { class: 'relay-btn', disabled: disabled || !planningFeedback.trim() }, 'Refine Plan')
+    feedback.oninput = () => {
+      planningFeedback = feedback.value
+      refine.disabled = disabled || !planningFeedback.trim()
+    }
+    refine.onclick = () => void runWorkerAction('relay.runPlanning', { feedback: planningFeedback.trim() })
+    card.append(el('div', { class: 'relay-actions' }, approve), feedback, el('div', { class: 'relay-actions' }, refine))
+  } else if (!complete && status !== 'running') {
+    const goal = contract.goal.trim()
+    const run = el('button', {
+      class: 'relay-btn primary', disabled: disabled || !goal || goal === DEFAULT_GOAL_PLACEHOLDER
+    }, status === 'paused' ? 'Resume Planning' : 'Run Planning')
+    run.onclick = () => void runWorkerAction('relay.runPlanning')
+    const disable = el('button', { class: 'relay-btn', disabled }, 'Turn Off Planning')
+    disable.onclick = () => commitContractEdit((current) => {
+      delete current.planning
+      delete current.approvedPlan
+      return current
+    })
+    card.append(el('div', { class: 'relay-actions' }, run, canDisable ? disable : null))
+    if (!goal || goal === DEFAULT_GOAL_PLACEHOLDER) {
+      card.append(el('div', { class: 'relay-meta' }, 'Describe your goal to start planning.'))
+    } else if (!validateContractForImplement(contract).ok) {
+      card.append(el('div', { class: 'relay-meta' }, 'Add an edge case now so the agents can plan how to verify it.'))
+    }
+  }
+
+  if (progress?.contributions.length) {
+    card.append(el('details', {},
+      el('summary', {}, `Agent contributions (${progress.contributions.length})`),
+      ...progress.contributions.map(({ agent, notes, elapsedMs }, index) =>
+        el('details', { class: 'relay-plan-turn' },
+          el('summary', {}, `Turn ${index + 1} · ${planningAgentLabel(agent)} · ${Math.ceil(elapsedMs / 1000)}s`),
+          el('pre', { class: 'relay-plan-text' }, notes)))))
+  }
+  return card
+}
+
 function buildRoleCard(role: 'implementer' | 'reviewer', contract: RelayContract): HTMLElement {
   const isImpl = role === 'implementer'
+  const label = isImpl ? 'Implementer' : 'Reviewer'
   const cfg = isImpl ? contract.implementer : contract.reviewer
   const execMode = isImpl ? contract.implementMode : contract.reviewMode
   const harnesses: HarnessInfo[] = state.pluginState?.harnesses ?? [
@@ -193,9 +543,11 @@ function buildRoleCard(role: 'implementer' | 'reviewer', contract: RelayContract
     }
   ]
 
-  const harnessSelect = el('select', { class: 'relay-select', disabled: docSession?.readOnly })
+  const harnessSelect = el('select', {
+    class: 'relay-select', 'aria-label': `${label} harness`, disabled: docSession?.readOnly
+  })
   for (const h of harnesses) {
-    const label = h.installed ? `${h.label} (installed)` : `${h.label} (not found)`
+    const label = h.id === 'openrouter' ? h.label : h.installed ? `${h.label} (installed)` : `${h.label} (not found)`
     const opt = el('option', { value: h.id }, label)
     if (h.id === cfg.harness) opt.selected = true
     harnessSelect.append(opt)
@@ -204,8 +556,10 @@ function buildRoleCard(role: 'implementer' | 'reviewer', contract: RelayContract
     const nextHarness = harnessSelect.value as HarnessId
     commitContractEdit((c) => ({
       ...c,
-      [role]: { ...c[role], harness: nextHarness }
+      [role]: { ...c[role], harness: nextHarness, model: nextHarness === 'openrouter' || cfg.harness === 'openrouter' ? '' : c[role].model },
+      ...(nextHarness === 'openrouter' ? { [isImpl ? 'implementMode' : 'reviewMode']: 'headless' } : {})
     }))
+    if (nextHarness === 'openrouter') return
     try {
       const res = await callWorker<{ harness: HarnessId; models: ModelOption[] }>(
         'relay.discoverModels',
@@ -220,85 +574,18 @@ function buildRoleCard(role: 'implementer' | 'reviewer', contract: RelayContract
     }
   }
 
-  const discoveredModels: ModelOption[] = state.pluginState?.modelsByHarness[cfg.harness] ?? []
-  const modelSelect = el('select', { class: 'relay-select', disabled: docSession?.readOnly })
-  modelSelect.append(el('option', { value: '' }, 'Harness default'))
-  let matchedModel = cfg.model === ''
-  for (const m of discoveredModels) {
-    const opt = el('option', { value: m.id }, `${m.label} (${m.id})`)
-    if (m.id === cfg.model) {
-      opt.selected = true
-      matchedModel = true
-    }
-    modelSelect.append(opt)
-  }
-  if (!matchedModel && cfg.model) {
-    const customOpt = el('option', { value: cfg.model }, `Custom: ${cfg.model}`)
-    customOpt.selected = true
-    modelSelect.append(customOpt)
-  }
-  modelSelect.onchange = () => {
-    commitContractEdit((c) => {
-      const reconciled = reconcileModelAndEffort({
-        harness: c[role].harness,
-        currentModel: c[role].model,
-        currentEffort: c[role].effort,
-        nextModel: modelSelect.value,
-        availableModelIds: discoveredModels.map((m) => m.id)
-      })
-      return {
-        ...c,
-        [role]: { ...c[role], model: reconciled.model, effort: reconciled.effort }
-      }
+  const apiMode = cfg.harness === 'openrouter'
+  const { modelControl, effort } = buildModelFields(role, label,
+    cfg, docSession?.readOnly ?? false, (config) => {
+      commitContractEdit((current) => ({
+        ...current,
+        [role]: { ...current[role], ...config }
+      }), false)
     })
-  }
 
-  const customModelInput = el('input', {
-    class: 'relay-input relay-mono',
-    type: 'text',
-    value: cfg.model,
-    placeholder: 'Or type any model slug...',
-    disabled: docSession?.readOnly
+  const modeSelect = el('select', {
+    class: 'relay-select', 'aria-label': `${label} execution mode`, disabled: docSession?.readOnly || apiMode
   })
-  customModelInput.onchange = () => {
-    commitContractEdit((c) => {
-      const reconciled = reconcileModelAndEffort({
-        harness: c[role].harness,
-        currentModel: c[role].model,
-        currentEffort: c[role].effort,
-        nextModel: customModelInput.value.trim(),
-        availableModelIds: discoveredModels.map((m) => m.id)
-      })
-      return {
-        ...c,
-        [role]: { ...c[role], model: reconciled.model, effort: reconciled.effort }
-      }
-    })
-  }
-
-  const effortSelect = el('select', { class: 'relay-select', disabled: docSession?.readOnly })
-  for (const lvl of ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as EffortLevel[]) {
-    const opt = el('option', { value: lvl }, lvl === 'default' ? 'Harness Default' : lvl)
-    if (lvl === cfg.effort) opt.selected = true
-    effortSelect.append(opt)
-  }
-  effortSelect.onchange = () => {
-    commitContractEdit((c) => {
-      const reconciled = reconcileModelAndEffort({
-        harness: c[role].harness,
-        currentModel: c[role].model,
-        currentEffort: c[role].effort,
-        nextEffort: effortSelect.value as EffortLevel,
-        availableModelIds: discoveredModels.map((m) => m.id)
-      })
-      return {
-        ...c,
-        [role]: { ...c[role], model: reconciled.model, effort: reconciled.effort }
-      }
-    })
-  }
-
-  const modeSelect = el('select', { class: 'relay-select', disabled: docSession?.readOnly })
   modeSelect.append(
     el('option', { value: 'interactive' }, 'Interactive Tab (Orca)'),
     el('option', { value: 'headless' }, 'Headless JSON (Background)')
@@ -322,17 +609,11 @@ function buildRoleCard(role: 'implementer' | 'reviewer', contract: RelayContract
       el('span', { class: 'relay-badge' }, isImpl ? 'Write Scope' : 'Read-Only')
     ),
     el('div', { class: 'relay-field' }, el('span', { class: 'relay-label' }, 'Harness'), harnessSelect),
-    el('div', { class: 'relay-field' }, el('span', { class: 'relay-label' }, 'Model'), modelSelect),
-    el(
-      'div',
-      { class: 'relay-field' },
-      el('span', { class: 'relay-label' }, 'Custom Model Slug'),
-      customModelInput
-    ),
+    el('div', { class: 'relay-field' }, el('span', { class: 'relay-label' }, 'Model'), modelControl),
     el(
       'div',
       { class: 'relay-grid-2' },
-      el('div', { class: 'relay-field' }, el('span', { class: 'relay-label' }, 'Effort'), effortSelect),
+      el('div', { class: 'relay-field' }, el('span', { class: 'relay-label' }, 'Effort'), effort),
       el('div', { class: 'relay-field' }, el('span', { class: 'relay-label' }, 'Execution Mode'), modeSelect)
     )
   )
@@ -366,7 +647,7 @@ function renderNonRelayGuard(root: HTMLElement): void {
       el(
         'p',
         { style: 'margin: 0; color: var(--orca-muted-foreground, #9ca3af);' },
-        'Switch back to Source view to edit it as normal Markdown, or initialize it as an Agent Relay contract.'
+        'Switch back to Source view to edit it as normal Markdown, or initialize it as a Dorca contract.'
       ),
       el('div', { class: 'relay-actions' }, initBtn)
     )
@@ -384,16 +665,28 @@ function render(): void {
 
   const contract = state.contract
   const readOnly = docSession?.readOnly ?? false
+  const workerForContract = state.pluginState?.activeContract?.id === contract.id ? state.pluginState : null
+  const candidateProgress = workerForContract?.planningProgress
+  const progress = candidateProgress?.brief === planningBrief(parseRelayMarkdown(state.rawText).contract ?? contract)
+    ? candidateProgress : undefined
+  const planningApproved = progress?.status === 'approved'
+  const planningRequired = Boolean(contract.planning || workerForContract?.activeContract?.planning || candidateProgress)
+  const planningPending = contract.phase === 'plan' && planningRequired && !planningApproved
+  const briefLocked = readOnly || candidateProgress?.status === 'running'
   const validation = validateContractForImplement(contract)
   const canFixMore = contract.fixRound < contract.maxFixRounds
   const hasCounterexample = contract.review.verdict === 'FAIL' && Boolean(contract.review.counterexample)
+  const workerError = !state.runningAction && state.pluginState?.activeContract?.id === contract.id
+    ? state.pluginState.lastError
+    : null
+  const actionError = state.errorMessage ?? workerError
 
   // Title input
   const titleInput = el('input', {
     class: 'relay-title-input',
     type: 'text',
     value: contract.title,
-    disabled: readOnly
+    disabled: briefLocked
   })
   titleInput.onchange = () => {
     commitContractEdit((c) => ({ ...c, title: titleInput.value.trim() || 'Untitled Relay Contract' }))
@@ -441,7 +734,7 @@ function render(): void {
     'button',
     {
       class: 'relay-btn primary',
-      disabled: readOnly || isBusy || !validation.ok
+      disabled: readOnly || isBusy || !validation.ok || (planningRequired && !planningApproved)
     },
     isBusy ? 'Running...' : 'Run Implement'
   )
@@ -474,12 +767,16 @@ function render(): void {
   )
   acceptBtn.onclick = () => void runWorkerAction('relay.gateDecision', { decision: 'accept' })
 
+  const replanWithFindings = canReplanWithFindings(contract)
   const replanBtn = el(
     'button',
-    { class: 'relay-btn', disabled: readOnly || isBusy },
-    'Replan'
+    { class: 'relay-btn', disabled: readOnly || isBusy ||
+        (replanWithFindings && workerForContract?.activeSession?.state === 'working') },
+    replanWithFindings ? 'Replan with Findings' : 'Replan'
   )
-  replanBtn.onclick = () => void runWorkerAction('relay.gateDecision', { decision: 'replan' })
+  replanBtn.onclick = () => void runWorkerAction('relay.gateDecision', {
+    decision: replanWithFindings ? 'replanWithFindings' : 'replan'
+  })
 
   const resumeBtn = el(
     'button',
@@ -505,14 +802,16 @@ function render(): void {
   PHASES.forEach((p, idx) => {
     const cls =
       idx === phaseIdx ? 'relay-step active' : idx < phaseIdx ? 'relay-step done' : 'relay-step'
-    const label = p.id === 'fix' ? `4. Fix (${contract.fixRound}/${contract.maxFixRounds})` : p.label
+    const label = p.id === 'fix' ? `4. Fix (${contract.fixRound}/${contract.maxFixRounds})`
+      : p.id === 'plan' && contract.planning ? '1. Sequential Planning' : p.label
     stepper.append(el('span', { class: cls }, label))
   })
 
   // Goal
   const goalTextarea = el('textarea', {
     class: 'relay-textarea',
-    disabled: readOnly
+    placeholder: DEFAULT_GOAL_PLACEHOLDER,
+    disabled: briefLocked
   })
   goalTextarea.value = contract.goal
   goalTextarea.onchange = () => {
@@ -522,7 +821,7 @@ function render(): void {
   // Scope list
   const scopeList = el('div', { class: 'relay-list' })
   contract.scope.forEach((item, idx) => {
-    const inp = el('input', { class: 'relay-input', type: 'text', value: item, disabled: readOnly })
+    const inp = el('input', { class: 'relay-input', type: 'text', value: item, disabled: briefLocked })
     inp.onchange = () => {
       commitContractEdit((c) => {
         const next = [...c.scope]
@@ -530,7 +829,7 @@ function render(): void {
         return { ...c, scope: next }
       })
     }
-    const delBtn = el('button', { class: 'relay-btn small', disabled: readOnly }, 'Remove')
+    const delBtn = el('button', { class: 'relay-btn small', disabled: briefLocked }, 'Remove')
     delBtn.onclick = () => {
       commitContractEdit((c) => ({
         ...c,
@@ -539,7 +838,7 @@ function render(): void {
     }
     scopeList.append(el('div', { class: 'relay-list-row' }, inp, delBtn))
   })
-  const addScopeBtn = el('button', { class: 'relay-btn small', disabled: readOnly }, '+ Add Scope Item')
+  const addScopeBtn = el('button', { class: 'relay-btn small', disabled: briefLocked }, '+ Add Scope Item')
   addScopeBtn.onclick = () => {
     commitContractEdit((c) => ({ ...c, scope: [...c.scope, 'New scope item'] }))
   }
@@ -550,7 +849,7 @@ function render(): void {
     const cb = el('input', {
       type: 'checkbox',
       checked: edge.checked,
-      disabled: readOnly
+      disabled: briefLocked
     })
     cb.onchange = () => {
       commitContractEdit((c) => {
@@ -563,7 +862,7 @@ function render(): void {
       class: 'relay-input',
       type: 'text',
       value: edge.text,
-      disabled: readOnly
+      disabled: briefLocked
     })
     inp.onchange = () => {
       commitContractEdit((c) => {
@@ -572,7 +871,7 @@ function render(): void {
         return { ...c, edgeCases: next }
       })
     }
-    const delBtn = el('button', { class: 'relay-btn small', disabled: readOnly }, 'Remove')
+    const delBtn = el('button', { class: 'relay-btn small', disabled: briefLocked }, 'Remove')
     delBtn.onclick = () => {
       commitContractEdit((c) => ({
         ...c,
@@ -581,7 +880,7 @@ function render(): void {
     }
     edgeList.append(el('div', { class: 'relay-list-row' }, cb, inp, delBtn))
   })
-  const addEdgeBtn = el('button', { class: 'relay-btn small', disabled: readOnly }, '+ Add Edge Case')
+  const addEdgeBtn = el('button', { class: 'relay-btn small', disabled: briefLocked }, '+ Add Edge Case')
   addEdgeBtn.onclick = () => {
     commitContractEdit((c) => ({
       ...c,
@@ -595,7 +894,7 @@ function render(): void {
     type: 'text',
     value: contract.testCommand,
     placeholder: 'e.g. npm test',
-    disabled: readOnly
+    disabled: briefLocked
   })
   testCmdInput.onchange = () => {
     commitContractEdit((c) => ({ ...c, testCommand: testCmdInput.value.trim() }))
@@ -724,6 +1023,17 @@ function render(): void {
       : null
   )
 
+  const roleCards = el(
+    'div',
+    { class: 'relay-grid-2' },
+    buildRoleCard('implementer', contract),
+    buildRoleCard('reviewer', contract)
+  )
+  const startFresh = el('button', {
+    class: 'relay-btn', disabled: isBusy || isNewRelayTemplate(state.rawText),
+    title: 'Open a blank contract using your saved defaults'
+  }, 'Start Fresh')
+  startFresh.onclick = () => void runWorkerAction('relay.createContract')
   // Assemble document view
   const children: HTMLElement[] = [
     el(
@@ -745,24 +1055,26 @@ function render(): void {
       el(
         'div',
         { class: 'relay-actions' },
-        runImplBtn,
-        runReviewBtn,
-        fixBtn,
-        acceptBtn,
-        replanBtn,
-        resumeBtn,
-        cancelBtn
+        planningPending ? null : runImplBtn,
+        contract.phase === 'plan' && planningRequired ? null : runReviewBtn,
+        contract.phase === 'plan' && planningRequired ? null : fixBtn,
+        contract.phase === 'plan' && planningRequired ? null : acceptBtn,
+        contract.phase === 'plan' && planningRequired ? null : replanBtn,
+        contract.phase === 'plan' && planningRequired ? null : resumeBtn,
+        cancelBtn,
+        startFresh
       ),
-      !validation.ok ? el('div', { class: 'relay-banner warning' }, validation.errors.join(' ')) : null,
+      newTemplateDraft && !state.pluginState?.contracts.some((entry) => entry.id === contract.id)
+        ? el('div', { class: 'relay-meta' }, 'Save this new contract in Orca before running an action.') : null,
+      !planningPending && !validation.ok ? el('div', { class: 'relay-banner warning' }, validation.errors.join(' ')) : null,
       state.statusMessage ? el('div', { class: 'relay-banner' }, state.statusMessage) : null,
-      state.errorMessage ? el('div', { class: 'relay-banner error' }, state.errorMessage) : null
+      actionError && actionError !== progress?.error ? el('div', { class: 'relay-banner error' }, actionError) : null,
+      !actionError && hasCounterexample && !canFixMore
+        ? el('div', { class: 'relay-banner warning' }, `Fix limit reached (${contract.fixRound}/${contract.maxFixRounds}).`)
+        : null
     ),
-    el(
-      'div',
-      { class: 'relay-grid-2' },
-      buildRoleCard('implementer', contract),
-      buildRoleCard('reviewer', contract)
-    ),
+    contract.phase === 'plan' && !contract.planning && buildPlanningCard(contract, undefined, readOnly || isBusy, true),
+    !planningPending && roleCards,
     el(
       'div',
       { class: 'relay-card' },
@@ -778,6 +1090,9 @@ function render(): void {
       ),
       edgeList
     ),
+    Boolean(contract.planning) && (contract.phase === 'plan' || planningApproved) &&
+      buildPlanningCard(contract, progress, readOnly || isBusy, !candidateProgress),
+    planningPending && roleCards,
     el(
       'div',
       { class: 'relay-card' },
@@ -816,6 +1131,18 @@ export async function startEditor(): Promise<void> {
     debounceMs: 250
   })
 
+  const initialText = docSession.value
+  if (!docSession.readOnly && isNewRelayTemplate(initialText)) {
+    try {
+      const draft = await callWorker<{ markdown: string }>('relay.newContractDraft')
+      if (docSession.value === initialText) {
+        docSession.change(draft.markdown)
+        newTemplateDraft = true
+      }
+    } catch (err) {
+      state.errorMessage = err instanceof Error ? err.message : String(err)
+    }
+  }
   applyRawDocument(docSession.value)
   render()
 
@@ -831,12 +1158,17 @@ export async function startEditor(): Promise<void> {
     return (
       active instanceof HTMLElement &&
       Boolean(root?.contains(active)) &&
-      (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')
+      (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || Boolean(active.closest('.relay-model-control')))
     )
   }
 
   window.orca.plugin.on('relay.stateChanged', (nextState) => {
     state.pluginState = nextState
+    if (backgroundRelayId && backgroundRelayId === state.contract?.id && !nextState.busy) {
+      state.statusMessage = nextState.lastNotice
+      state.errorMessage = nextState.lastError
+      backgroundRelayId = null
+    }
     if (!isEditingActiveField()) {
       render()
     }

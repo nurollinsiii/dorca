@@ -1,0 +1,7 @@
+{
+  "name": "dorca",
+  "private": true,
+  "scripts": {
+    "test": "orca plugin test ."
+  }
+}

@@ -12,6 +12,7 @@ import {
   type HarnessId,
   type MaxFixRounds
 } from './security'
+import { parsePlanningConfig, planningConfigFields, type PlanningConfig } from './planning'
 
 export type RelayPhase = 'plan' | 'implement' | 'review' | 'fix' | 'gate' | 'accepted'
 export type VerdictStatus = 'PENDING' | 'PASS' | 'FAIL'
@@ -68,6 +69,8 @@ export interface RelayContract {
   review: ReviewVerdict
   handoffLog: string[]
   extraSections: ExtraMarkdownSection[]
+  planning?: PlanningConfig
+  approvedPlan?: { fingerprint: string; text: string }
 }
 
 export interface RelayParseResult {
@@ -109,8 +112,8 @@ export function createDefaultRelayContract(overrides: Partial<RelayContract> = {
     phase: overrides.phase ?? 'plan',
     fixRound: overrides.fixRound ?? 0,
     maxFixRounds: overrides.maxFixRounds ?? 1,
-    implementMode: overrides.implementMode ?? 'interactive',
-    reviewMode: overrides.reviewMode ?? 'headless',
+    implementMode: validateExecutionMode(overrides.implementMode, 'interactive', overrides.implementer?.harness),
+    reviewMode: validateExecutionMode(overrides.reviewMode, 'headless', overrides.reviewer?.harness),
     ...(overrides.autoReview !== undefined ? { autoReview: overrides.autoReview } : {}),
     testCommand: overrides.testCommand ?? 'npm test',
     lastTestStatus: overrides.lastTestStatus ?? 'not run',
@@ -140,7 +143,9 @@ export function createDefaultRelayContract(overrides: Partial<RelayContract> = {
       counterexample: null
     },
     handoffLog: overrides.handoffLog ?? ['Contract initialized.'],
-    extraSections: overrides.extraSections ?? []
+    extraSections: overrides.extraSections ?? [],
+    ...(overrides.planning ? { planning: overrides.planning } : {}),
+    ...(overrides.approvedPlan ? { approvedPlan: overrides.approvedPlan } : {})
   }
 }
 
@@ -219,6 +224,31 @@ export function isRelayContractMarkdown(raw: string): boolean {
   const parsed = parseSimpleYamlFrontmatter(frontmatterRaw)
   const ver = String(parsed.relayVersion ?? '').trim()
   return ver === '1'
+}
+
+export function isNewRelayTemplate(raw: string): boolean {
+  const { frontmatterRaw } = extractFrontmatter(raw)
+  if (!frontmatterRaw) return false
+  const fm = parseSimpleYamlFrontmatter(frontmatterRaw)
+  // Earlier Orca + templates were copied verbatim. Upgrade only an untouched copy.
+  const current = fm.relayTemplate === '1' && fm.id === 'relay-template'
+  const legacy = fm.id === 'relay-contract-1' && fm.updatedAt === '2026-11-15T00:00:00.000Z'
+  if (!current && !legacy) return false
+  const contract = parseRelayMarkdown(raw).contract
+  if (!contract || contract.phase !== 'plan' || contract.fixRound !== 0 || contract.approvedPlan ||
+      contract.extraSections.length || contract.review.verdict !== 'PENDING' || contract.review.summary ||
+      contract.review.evidence || contract.review.counterexample || contract.lastTestStatus !== 'not run' ||
+      contract.handoffLog.length !== 1 || contract.handoffLog[0] !== 'Contract initialized.') return false
+  if (current) {
+    return contract.title === 'New Relay Task' && !contract.goal && !contract.scope.length && !contract.edgeCases.length
+  }
+  return contract.title === 'Untitled Relay Contract' && contract.testCommand === 'npm test' &&
+    contract.implementer.harness === 'antigravity' && contract.implementer.model === 'claude-sonnet-5-5-high' &&
+    contract.reviewer.harness === 'antigravity' && contract.reviewer.model === 'gemini-4-hydrogen-high' &&
+    contract.goal === DEFAULT_GOAL_PLACEHOLDER &&
+    contract.scope.join('\n') === 'Target files or modules in scope\nExplicit non-goals / constraints' &&
+    contract.edgeCases.length === 1 && contract.edgeCases[0]?.text === DEFAULT_EDGE_CASE_PLACEHOLDER &&
+    !contract.edgeCases[0].checked
 }
 
 interface ParsedSection {
@@ -417,6 +447,8 @@ export function parseRelayMarkdown(raw: string): RelayParseResult {
       ? (fm.reviewer as Record<string, unknown>)
       : {}
 
+  const implementerHarness = validateHarnessId(implRaw.harness)
+  const reviewerHarness = validateHarnessId(revRaw.harness)
   const rawPhase = String(fm.phase ?? 'plan').trim().toLowerCase() as RelayPhase
   const phase: RelayPhase = VALID_PHASES.has(rawPhase) ? rawPhase : 'plan'
   const rawFixRound = Number(fm.fixRound ?? 0)
@@ -435,6 +467,11 @@ export function parseRelayMarkdown(raw: string): RelayParseResult {
   let handoffLog: string[] = []
   const extraSections: ExtraMarkdownSection[] = []
 
+  const fingerprint = String(fm.planningApproval ?? '')
+  const approvedSection = fm.planning && /^[a-f0-9]{64}$/.test(fingerprint)
+    ? sections.find((section) => section.heading.trim().toLowerCase() === 'approved plan' &&
+      section.body.startsWith(`<!-- relay-plan:${fingerprint} -->\n`))
+    : undefined
   for (const section of sections) {
     const key = section.heading.trim().toLowerCase()
     if (key === 'goal') {
@@ -449,13 +486,18 @@ export function parseRelayMarkdown(raw: string): RelayParseResult {
       review = parseReviewSection(section.body)
     } else if (key === 'handoff log') {
       handoffLog = parseBulletLines(section.body)
-    } else {
+    } else if (section !== approvedSection) {
       extraSections.push(section)
     }
   }
 
   const fmTestCmd = typeof fm.testCommand === 'string' ? fm.testCommand.trim() : ''
   const verification = parseVerificationSection(verificationBody, fmTestCmd)
+  const planning = fm.planning && typeof fm.planning === 'object'
+    ? parsePlanningConfig(fm.planning as Record<string, unknown>)
+    : undefined
+  const approvedPlan = planning ? approvedSection?.body
+    .split('\n').slice(1).map((line) => line.replace(/^> ?/, '')).join('\n').trim() : undefined
 
   const title = sanitizeUntrustedText(
     String(fm.title ?? h1Match?.[1] ?? 'Untitled Relay Contract'),
@@ -469,21 +511,21 @@ export function parseRelayMarkdown(raw: string): RelayParseResult {
     phase,
     fixRound,
     maxFixRounds: validateMaxFixRounds(fm.maxFixRounds, 1),
-    implementMode: validateExecutionMode(fm.implementMode, 'interactive'),
-    reviewMode: validateExecutionMode(fm.reviewMode, 'headless'),
+    implementMode: validateExecutionMode(fm.implementMode, 'interactive', implementerHarness),
+    reviewMode: validateExecutionMode(fm.reviewMode, 'headless', reviewerHarness),
     ...(fm.autoReview === true || String(fm.autoReview ?? '').trim().toLowerCase() === 'true'
       ? { autoReview: true }
       : {}),
     testCommand: verification.testCommand || fmTestCmd || 'npm test',
     lastTestStatus: verification.lastTestStatus || 'not run',
     implementer: {
-      harness: validateHarnessId(implRaw.harness, 'antigravity'),
-      model: validateModelId(implRaw.model),
+      harness: implementerHarness,
+      model: validateModelId(implRaw.model, implementerHarness),
       effort: validateEffortLevel(implRaw.effort, 'high')
     },
     reviewer: {
-      harness: validateHarnessId(revRaw.harness, 'antigravity'),
-      model: validateModelId(revRaw.model),
+      harness: reviewerHarness,
+      model: validateModelId(revRaw.model, reviewerHarness),
       effort: validateEffortLevel(revRaw.effort, 'high')
     },
     updatedAt:
@@ -495,7 +537,9 @@ export function parseRelayMarkdown(raw: string): RelayParseResult {
     edgeCases,
     review,
     handoffLog,
-    extraSections
+    extraSections,
+    ...(planning ? { planning } : {}),
+    ...(approvedPlan ? { approvedPlan: { fingerprint, text: approvedPlan } } : {})
   }
 
   return { isRelayContract: true, contract, lineEnding }
@@ -542,23 +586,25 @@ export function serializeRelayMarkdown(
     `  harness: ${contract.reviewer.harness}`,
     `  model: ${quoteYamlIfNeeded(contract.reviewer.model)}`,
     `  effort: ${contract.reviewer.effort}`,
+    ...(contract.planning ? [
+      'planning:',
+      ...Object.entries(planningConfigFields(contract.planning))
+        .map(([key, value]) => `  ${key}: ${quoteYamlIfNeeded(value)}`),
+      ...(contract.approvedPlan ? [`planningApproval: ${contract.approvedPlan.fingerprint}`] : [])
+    ] : []),
     `updatedAt: ${contract.updatedAt || new Date().toISOString()}`,
     '---',
     '',
     `# ${contract.title || 'Untitled Relay Contract'}`,
     '',
     '## Goal',
-    contract.goal.trim() || DEFAULT_GOAL_PLACEHOLDER,
+    contract.goal.trim(),
     '',
     '## Scope',
-    ...(contract.scope.length > 0
-      ? contract.scope.map((item) => `- ${item.trim()}`)
-      : ['- Define target files and explicit non-goals']),
+    ...contract.scope.map((item) => `- ${item.trim()}`),
     '',
     '## Edge Cases',
-    ...(contract.edgeCases.length > 0
-      ? contract.edgeCases.map((item) => `- [${item.checked ? 'x' : ' '}] ${item.text.trim()}`)
-      : [`- [ ] ${DEFAULT_EDGE_CASE_PLACEHOLDER}`]),
+    ...contract.edgeCases.map((item) => `- [${item.checked ? 'x' : ' '}] ${item.text.trim()}`),
     '',
     '## Verification',
     `- Command: \`${contract.testCommand.trim() || 'npm test'}\``,
@@ -581,6 +627,12 @@ export function serializeRelayMarkdown(
       ? contract.handoffLog.map((entry) => `- ${entry.trim()}`)
       : ['- Contract initialized.'])
   ]
+
+  if (contract.planning && contract.approvedPlan) {
+    const { fingerprint, text } = contract.approvedPlan
+    lines.push('', '## Approved Plan', `<!-- relay-plan:${fingerprint} -->`,
+      ...text.split('\n').map((line) => `> ${line}`))
+  }
 
   for (const extra of contract.extraSections) {
     if (!extra.heading.trim()) continue
@@ -726,6 +778,8 @@ export function mergeRelayDocuments(baseRaw: string, outsideRaw: string, mineRaw
     return mineStr !== baseStr ? mineVal : outsideVal
   }
 
+  const planning = pickJson(b.planning, o.planning, m.planning)
+  const approvedPlan = pickJson(b.approvedPlan, o.approvedPlan, m.approvedPlan)
   const merged: RelayContract = {
     relayVersion: 1,
     id: pickScalar(b.id, o.id, m.id),
@@ -749,7 +803,9 @@ export function mergeRelayDocuments(baseRaw: string, outsideRaw: string, mineRaw
     review:
       JSON.stringify(o.review) !== JSON.stringify(b.review) ? o.review : m.review,
     handoffLog: pickJson(b.handoffLog, o.handoffLog, m.handoffLog),
-    extraSections: pickJson(b.extraSections, o.extraSections, m.extraSections)
+    extraSections: pickJson(b.extraSections, o.extraSections, m.extraSections),
+    ...(planning ? { planning } : {}),
+    ...(approvedPlan ? { approvedPlan } : {})
   }
 
   return serializeRelayMarkdown(merged, outside.lineEnding)

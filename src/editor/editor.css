@@ -1,5 +1,9 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
+}
+
+html.light {
+  color-scheme: light;
 }
 
 * {
@@ -208,6 +212,105 @@ button.relay-btn.small {
   gap: 12px;
 }
 
+.relay-planning-agents {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.relay-planning-agent-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.relay-planning-agent-title input {
+  margin: 0;
+}
+
+.relay-planning-defaults {
+  margin-top: 8px;
+}
+
+.relay-model-control {
+  position: relative;
+  display: flex;
+  gap: 4px;
+}
+
+.relay-model-control .relay-input {
+  min-width: 0;
+}
+
+button.relay-model-toggle {
+  padding-inline: 9px;
+}
+
+.relay-model-menu {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 0;
+  top: calc(100% + 4px);
+  max-height: min(17rem, 40vh);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--orca-border, #737373);
+  border-radius: 6px;
+  background: var(--orca-popover, Canvas);
+  color: var(--orca-popover-foreground, CanvasText);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.relay-model-option {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.relay-model-option[hidden] {
+  display: none;
+}
+
+.relay-model-status {
+  padding: 6px 8px;
+}
+
+.relay-model-option:hover,
+.relay-model-option:focus-visible {
+  background: var(--orca-accent, color-mix(in srgb, currentColor 12%, transparent));
+  color: var(--orca-accent-foreground, inherit);
+}
+
+.relay-model-option small {
+  display: block;
+  color: var(--orca-muted-foreground, inherit);
+}
+
+.relay-plan-text {
+  margin: 0;
+  padding: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  line-height: 1.6;
+  border: 1px solid var(--orca-border, rgba(127, 127, 127, 0.35));
+  border-radius: 6px;
+}
+
+.relay-plan-turn {
+  margin: 6px 0 6px 12px;
+}
+
 .relay-field {
   display: flex;
   flex-direction: column;
@@ -233,6 +336,11 @@ textarea.relay-textarea {
   padding: 6px 8px;
   font-family: inherit;
   font-size: 13px;
+}
+
+select.relay-select option {
+  background-color: var(--orca-popover, Canvas);
+  color: var(--orca-popover-foreground, CanvasText);
 }
 
 textarea.relay-textarea {

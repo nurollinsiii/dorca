@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { RelayContract, ReviewVerdict } from './relay-format'
+import { PLANNING_HARNESSES, PLANNING_OUTPUT_SCHEMA, type PlanningHarness } from './planning'
 import {
   extractModelEffortSuffix,
   hasUnsafeTemplateShellMeta,
@@ -16,7 +17,7 @@ import {
   type HarnessId
 } from './security'
 
-export type RelayTurnRole = 'implement' | 'review' | 'fix'
+export type RelayTurnRole = 'implement' | 'review' | 'fix' | 'plan'
 
 export interface ModelOption {
   id: string
@@ -118,6 +119,13 @@ const HARNESS_META: Record<
     supportsEffortFlag: false,
     supportsHeadlessJson: true
   },
+  openrouter: {
+    label: 'OpenRouter',
+    binaries: [],
+    supportsLaunchModelFlag: false,
+    supportsEffortFlag: false,
+    supportsHeadlessJson: true
+  },
   custom: {
     label: 'Custom CLI',
     binaries: [],
@@ -143,20 +151,33 @@ export const CURATED_MODELS_BY_HARNESS: Record<HarnessId, ModelOption[]> = {
     { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' }
   ],
   claude: [
-    { id: 'sonnet', label: 'Claude Sonnet' },
-    { id: 'opus', label: 'Claude Opus' },
-    { id: 'fable', label: 'Claude Fable' }
+    { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
+    { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+    { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
+    { id: 'claude-fable-5-1', label: 'Claude Fable 5.1' },
+    { id: 'claude-fable-5', label: 'Claude Fable 5' },
+    { id: 'claude-opus-5', label: 'Claude Opus 5' },
+    { id: 'claude-sonnet-5', label: 'Claude Sonnet 5' },
+    { id: 'claude-opus-4-8', label: 'Claude Opus 4.8' },
+    { id: 'claude-opus-4-7', label: 'Claude Opus 4.7' },
+    { id: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
+    { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+    { id: 'claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5' },
+    { id: 'fable', label: 'Claude Fable (alias)' },
+    { id: 'opus', label: 'Claude Opus (alias)' },
+    { id: 'sonnet', label: 'Claude Sonnet (alias)' },
+    { id: 'haiku', label: 'Claude Haiku (alias)' }
   ],
-  codex: [
-    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
-    { id: 'gpt-5-codex', label: 'GPT-5 Codex' }
-  ],
+  // Codex model availability depends on the account and provider in the launch environment.
+  codex: [],
   cursor: [
     { id: 'auto', label: 'Auto' },
     { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
     { id: 'claude-opus-4-8', label: 'Claude Opus 4.8' }
   ],
   opencode: [],
+  openrouter: [],
   custom: []
 }
 
@@ -298,6 +319,7 @@ export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv())
     'codex',
     'cursor',
     'opencode',
+    'openrouter',
     'custom'
   ]
   return order.map((id) => {
@@ -310,7 +332,7 @@ export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv())
     return {
       id,
       label: meta.label,
-      installed: id === 'custom' ? true : Boolean(resolved),
+      installed: id === 'openrouter' || id === 'custom' || Boolean(resolved),
       executablePath: resolved?.rawPath ?? null,
       supportsLaunchModelFlag: meta.supportsLaunchModelFlag,
       supportsEffortFlag: meta.supportsEffortFlag,
@@ -354,13 +376,35 @@ export function setAgyModelsRunnerForTests(runner: AgyModelsRunner | null): void
 }
 
 /**
- * Discovers available models for a harness (`agy models` for Antigravity, curated fallback otherwise).
+ * Uses the local catalogs for Codex and Antigravity and curated options for other CLI harnesses.
  */
 export async function discoverModelsForHarness(
   harness: HarnessId,
   signal?: AbortSignal,
   env: NodeJS.ProcessEnv = buildCliEnv()
 ): Promise<ModelOption[]> {
+  if (harness === 'codex') {
+    const home = env.HOME || env.USERPROFILE
+    const codexHome = env.CODEX_HOME || (home ? path.join(home, '.codex') : '')
+    if (!path.isAbsolute(codexHome)) return []
+    try {
+      const catalog = JSON.parse(readFileSync(path.join(codexHome, 'models_cache.json'), 'utf8')) as {
+        models?: { slug?: unknown; display_name?: unknown; visibility?: unknown }[]
+      } | null
+      if (!Array.isArray(catalog?.models)) return []
+      const models = new Map<string, ModelOption>()
+      for (const model of catalog.models) {
+        if (!model || (model.visibility !== undefined && model.visibility !== 'list')) continue
+        const id = validateModelId(model.slug, harness)
+        if (!id || models.has(id)) continue
+        const label = typeof model.display_name === 'string' ? sanitizeUntrustedText(model.display_name, 80) : ''
+        models.set(id, { id, label: label || id })
+      }
+      return [...models.values()]
+    } catch {
+      return []
+    }
+  }
   if (harness === 'antigravity') {
     const exe = resolveExecutableOnPath('agy', env)
     if (customAgyModelsRunnerForTests) {
@@ -428,6 +472,11 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
     contract.edgeCases.length > 0
       ? contract.edgeCases.map((e) => `- [${e.checked ? 'x' : ' '}] ${e.text}`).join('\n')
       : '- (none specified)'
+  const approvedPlan = contract.approvedPlan
+    ? ['', '## Human-approved implementation plan',
+        'Use this plan within the contract scope. Surface deviations and unresolved decisions to the human.',
+        contract.approvedPlan.text]
+    : []
 
   if (role === 'review') {
     const diffText = sanitizeMultilineOutput(options.gitDiff || '(no git diff)', 14_000)
@@ -462,6 +511,7 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
       `- Goal: ${contract.goal}`,
       `- Scope:\n${scopeList}`,
       `- Edge Cases:\n${edgeCaseList}`,
+      ...approvedPlan,
       ...scopeDriftBlock,
       '',
       `## Git Diff`,
@@ -507,7 +557,7 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
           `- Expected: ${cx.expected || '-'}`,
           `- Actual: ${cx.actual || '-'}`,
           `- File Hint: ${cx.fileHint || '-'}`,
-          `- First add or update a test reproducing this exact counterexample, then fix the code and run \`${contract.testCommand}\`.`
+          '- First add or update a regression test for this counterexample, then fix the code.'
         ]
       : []
 
@@ -518,7 +568,7 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
     `## Rules`,
     `- Work cleanly within the Scope below. Do not broaden scope unnecessarily.`,
     `- Ensure tests cover all Edge Cases listed below.`,
-    `- Run verification command \`${contract.testCommand || 'npm test'}\` before finishing and report exact pass/fail results.`,
+    '- Leave verification to the isolated Agent Relay test runner. Do not execute project test commands on the host.',
     '',
     `## Goal`,
     contract.goal,
@@ -528,6 +578,7 @@ export function buildTurnPromptFileContent(options: TurnPromptBuildOptions): str
     '',
     `## Edge Cases`,
     edgeCaseList,
+    ...approvedPlan,
     ...fixBlock,
     ''
   ].join('\n')
@@ -549,6 +600,7 @@ export function buildHeadlessInvocation(options: {
   effort: EffortLevel
   role: RelayTurnRole
   turnFileRelPath: string
+  outputSchemaPath?: string
   customCommandTemplate?: string
   env?: NodeJS.ProcessEnv
 }): HeadlessInvocation | { error: string } {
@@ -557,8 +609,15 @@ export function buildHeadlessInvocation(options: {
   const model = validateModelId(options.model)
   const effort = validateEffortLevel(options.effort, 'default')
   const isReview = options.role === 'review'
+  const isPlanning = options.role === 'plan'
+  const readOnly = isReview || isPlanning
+  const schema = isPlanning ? PLANNING_OUTPUT_SCHEMA : REVIEW_VERDICT_JSON_SCHEMA
   const shortPrompt = `Read ${options.turnFileRelPath} and follow all instructions strictly.`
 
+  if (isPlanning && !PLANNING_HARNESSES.includes(harness as PlanningHarness)) {
+    return { error: 'This harness does not support Relay planning.' }
+  }
+  if (harness === 'openrouter') return { error: 'OpenRouter runs through the headless API.' }
   if (harness === 'custom') {
     const rawTpl = (options.customCommandTemplate ?? '').trim()
     if (!rawTpl) {
@@ -610,12 +669,13 @@ export function buildHeadlessInvocation(options: {
 
   const args = [...exe.prefixArgs]
   if (harness === 'antigravity') {
-    args.push('-p', shortPrompt, '--mode', isReview ? 'plan' : 'accept-edits')
-    if (isReview) {
-      args.push('--sandbox', '--output-format', 'json', '--json-schema', REVIEW_VERDICT_JSON_SCHEMA)
+    args.push('-p', shortPrompt, '--mode', readOnly ? 'plan' : 'accept-edits')
+    if (readOnly) {
+      args.push('--sandbox', '--output-format', 'json', '--json-schema', schema)
     } else {
       args.push('--output-format', 'json')
     }
+    if (isPlanning) args.push('--disable-slash-commands')
     if (model) args.push('--model', model)
     // Antigravity model IDs often encode effort directly (`*-low`, `*-high`); passing a
     // mismatched `--effort` causes `agy` to reject the model selection.
@@ -636,15 +696,24 @@ export function buildHeadlessInvocation(options: {
     if (model) args.push('-m', model)
   } else if (harness === 'claude') {
     args.push('-p', shortPrompt, '--output-format', 'json')
-    if (isReview) {
-      args.push('--permission-mode', 'plan', '--json-schema', REVIEW_VERDICT_JSON_SCHEMA)
+    if (readOnly) {
+      args.push('--permission-mode', 'plan', '--json-schema', schema)
+    }
+    if (isPlanning) {
+      args.push('--safe-mode', '--strict-mcp-config', '--tools', 'Read,Grep,Glob', '--no-session-persistence')
     }
     if (model) args.push('--model', model)
     if (effort !== 'default') args.push('--effort', effort)
   } else if (harness === 'codex') {
+    if (isPlanning) args.push('-a', 'never')
     args.push('exec', shortPrompt, '--json')
-    if (isReview) args.push('--sandbox', 'read-only')
+    if (readOnly) args.push('--sandbox', 'read-only')
+    if (isPlanning) {
+      args.push('--ephemeral', '-c', 'mcp_servers={}', '-c', 'web_search="disabled"')
+      if (options.outputSchemaPath) args.push('--output-schema', options.outputSchemaPath)
+    }
     if (model) args.push('--model', model)
+    if (effort !== 'default') args.push('-c', `model_reasoning_effort=${effort}`)
   } else if (harness === 'cursor') {
     args.push('-p', shortPrompt, '--output-format', 'json')
     if (model) args.push('--model', model)
@@ -687,6 +756,7 @@ export function buildInteractiveLaunchPlan(options: {
   const isReview = options.role === 'review'
 
   const shortPrompt = `Read ${options.turnFileRelPath} and follow all instructions strictly.`
+  if (harness === 'openrouter') throw new Error('OpenRouter runs through the headless API.')
   const orcaAgentId = harness === 'custom' ? 'antigravity' : harness
 
   const cliArgs = [
@@ -722,8 +792,12 @@ export function buildInteractiveLaunchPlan(options: {
     hookCommandFlags.push('--mode', 'plan', '--sandbox')
   } else if (harness === 'claude' && isReview) {
     hookCommandFlags.push('--permission-mode', 'plan')
-  } else if (harness === 'codex' && isReview) {
-    hookCommandFlags.push('--sandbox', 'read-only')
+  } else if (harness === 'codex') {
+    if (isReview) hookCommandFlags.push('--sandbox', 'read-only')
+    // Orca requires a model with --effort. Codex can override effort on its own.
+    if (!model && effort !== 'default') {
+      hookCommandFlags.push('-c', `model_reasoning_effort=${effort}`)
+    }
   }
 
   return {
