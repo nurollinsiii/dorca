@@ -311,7 +311,7 @@ export function resolveExecutableOnPath(
 /**
  * Detects which supported agent harnesses are currently installed on this machine.
  */
-export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv()): HarnessInfo[] {
+export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv(), agy?: ResolvedExecutable): HarnessInfo[] {
   const order: HarnessId[] = [
     'antigravity',
     'gemini',
@@ -324,11 +324,7 @@ export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv())
   ]
   return order.map((id) => {
     const meta = HARNESS_META[id]
-    let resolved: ResolvedExecutable | null = null
-    for (const bin of meta.binaries) {
-      resolved = resolveExecutableOnPath(bin, env)
-      if (resolved) break
-    }
+    const resolved = resolveHarnessExecutable(id, env, agy)
     return {
       id,
       label: meta.label,
@@ -339,6 +335,15 @@ export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv())
       supportsHeadlessJson: meta.supportsHeadlessJson
     }
   })
+}
+
+function resolveHarnessExecutable(id: HarnessId, env: NodeJS.ProcessEnv, agy?: ResolvedExecutable): ResolvedExecutable | null {
+  if (id === 'antigravity' && agy) return agy
+  for (const binary of HARNESS_META[id].binaries) {
+    const resolved = resolveExecutableOnPath(binary, env)
+    if (resolved) return resolved
+  }
+  return null
 }
 
 /**
@@ -381,7 +386,8 @@ export function setAgyModelsRunnerForTests(runner: AgyModelsRunner | null): void
 export async function discoverModelsForHarness(
   harness: HarnessId,
   signal?: AbortSignal,
-  env: NodeJS.ProcessEnv = buildCliEnv()
+  env: NodeJS.ProcessEnv = buildCliEnv(),
+  agy?: ResolvedExecutable
 ): Promise<ModelOption[]> {
   if (harness === 'codex') {
     const home = env.HOME || env.USERPROFILE
@@ -406,7 +412,7 @@ export async function discoverModelsForHarness(
     }
   }
   if (harness === 'antigravity') {
-    const exe = resolveExecutableOnPath('agy', env)
+    const exe = resolveHarnessExecutable('antigravity', env, agy)
     if (customAgyModelsRunnerForTests) {
       const out = await customAgyModelsRunnerForTests(
         exe ?? { command: 'agy', prefixArgs: [], rawPath: 'agy' },
@@ -609,6 +615,7 @@ export function buildHeadlessInvocation(options: {
   outputSchemaPath?: string
   customCommandTemplate?: string
   env?: NodeJS.ProcessEnv
+  agy?: ResolvedExecutable
 }): HeadlessInvocation | { error: string } {
   const env = options.env ?? buildCliEnv()
   const harness = validateHarnessId(options.harness)
@@ -664,11 +671,7 @@ export function buildHeadlessInvocation(options: {
   }
 
   const meta = HARNESS_META[harness]
-  let exe: ResolvedExecutable | null = null
-  for (const bin of meta.binaries) {
-    exe = resolveExecutableOnPath(bin, env)
-    if (exe) break
-  }
+  const exe = resolveHarnessExecutable(harness, env, options.agy)
   if (!exe) {
     return { error: `${meta.label} CLI was not found on PATH.` }
   }

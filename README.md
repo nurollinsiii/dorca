@@ -8,14 +8,14 @@ Dorca builds on Carlos Manuel Díaz’s [Agent Relay](https://github.com/CarlosM
 
 ## Install
 
-Dorca v0.3.0 includes the stoplight shown below and requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.3.0) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
+Dorca v0.3.1 includes the workflow stoplight and supports Antigravity in WSL workspaces. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.3.1) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
 
-In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.3.0`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
+In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.3.1`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
 
 You can also install from the CLI.
 
 ```sh
-orca plugin install nurollinsiii/dorca@v0.3.0
+orca plugin install nurollinsiii/dorca@v0.3.1
 ```
 
 ## Quick start

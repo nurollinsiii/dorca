@@ -5,11 +5,13 @@ import { assert, mockEditorHost, test } from 'orca/testing'
 import { findEditorContractTarget, getWorkflowView, matchesEditorContractTarget } from './editor/workflow'
 import type { RelayPluginState } from './protocol'
 import { DEFAULT_PLANNING } from './planning'
+import { wslWorkspace } from './wsl-agy'
 import {
   buildCliEnv,
   buildHeadlessInvocation,
   buildInteractiveLaunchPlan,
   buildTurnPromptFileContent,
+  detectInstalledHarnesses,
   discoverModelsForHarness,
   parseAgyModelsOutput,
   parseReviewVerdictOutput,
@@ -35,6 +37,32 @@ import {
   redactSecrets,
   validateRelativeWorkspacePath
 } from './security'
+
+test('WSL Antigravity uses the workspace distro and keeps provider arguments separate', () => {
+  const distro = 'Ubuntu-24.04'
+  const directory = '/home/dev/Client A/repo'
+  for (const root of ['//wsl.localhost/', '//wsl$/', '//?/UNC/wsl.localhost/']) {
+    assert.deepEqual(wslWorkspace(root + distro + directory), { distro, directory })
+  }
+  assert.deepEqual(wslWorkspace('//wsl$/Ubuntu'), { distro: 'Ubuntu', directory: '/' })
+  for (const root of ['C:/repos/test', '/home/dev/repo', '//server/Ubuntu/repo', '//wsl.localhost.example/dev/test']) {
+    assert.equal(wslWorkspace(root), null)
+  }
+
+  const agy = { command: 'wsl.exe', rawPath: '//wsl.localhost/Ubuntu-24.04/home/dev/.local/bin/agy',
+    prefixArgs: ['--distribution', distro, '--cd', directory, '--exec', '/home/dev/.local/bin/agy'] }
+  const env = { PATH: '' }
+  assert.equal(detectInstalledHarnesses(env, agy).find(h => h.id === 'antigravity')?.executablePath, agy.rawPath)
+  for (const role of ['plan', 'review', 'implement', 'fix'] as const) {
+    const invocation = buildHeadlessInvocation({ harness: 'antigravity', model: 'gemini-4-neon-xhigh',
+      effort: 'xhigh', turnFileRelPath: '.orca/relay/plan.turn.md', role, env, agy })
+    if ('error' in invocation) assert.fail(invocation.error)
+    assert.equal(invocation.executable.command, agy.command)
+    assert.deepEqual(invocation.args.slice(0, agy.prefixArgs.length), agy.prefixArgs)
+    assert.ok(invocation.args.includes('Read .orca/relay/plan.turn.md and follow all instructions strictly.'))
+    assert.equal(invocation.args.includes('--sandbox'), role === 'plan' || role === 'review')
+  }
+})
 
 test('an editor keeps its saved contract target across same-ID workspace changes', () => {
   const contract = createDefaultRelayContract({ id: 'duplicate-id' })
