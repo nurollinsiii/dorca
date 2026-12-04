@@ -889,7 +889,7 @@ function render(workflowOnly = false): void {
   const actionError = state.errorMessage ?? workerError
   const workerSession = workerForContract?.activeSession
   const sessionInProgress = workerSession?.mode === 'interactive' && Boolean(workerSession.terminalId) &&
-    (workerSession.state === 'working' || workerSession.state === 'waiting' || workerSession.state === 'blocked')
+    (workerSession.state === 'working' || workerSession.state === 'waiting' || workerSession.state === 'blocked' || workerSession.awaitingHandoff === true)
   const busyElsewhere = Boolean(state.pluginState?.busy && (!workerForContract || state.pluginState.backgroundTurnElsewhere))
   const isBusy = state.runningAction || Boolean(state.pluginState?.busy) || sessionInProgress
   const verification = parseTestCommandSpec(contract.testCommand)

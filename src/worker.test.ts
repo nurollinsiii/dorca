@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -68,6 +69,52 @@ async function waitUntil(condition: () => boolean, message: string) {
     await new Promise(resolve => setTimeout(resolve, 15))
   }
 }
+
+function writeHandoff(root: string, id: string) {
+  const prefix = path.join(root, '.orca', 'relay', id)
+  const turn = readFileSync(prefix + '.turn.md', 'utf8')
+  const instruction = /As your last file edit, write exactly `([a-f0-9-]+)` to `([^`]+)`/.exec(turn)
+  assert.ok(instruction)
+  writeFileSync(path.join(root, instruction[2]!), instruction[1]! + '\n')
+}
+
+test('review after a worker restart waits for the current writer receipt and admits one reviewer', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dorca-writer-handoff-'))
+  const relativePath = 'handoff.relay.md'
+  const contract = createDefaultRelayContract({ id: 'handoff', goal: 'Handle an empty name',
+    edgeCases: [{ text: 'Blank input', checked: false }], implementMode: 'interactive', reviewMode: 'interactive' })
+  writeFileSync(path.join(root, relativePath), serializeRelayMarkdown(contract))
+  const host = createWorkspaceHost(root, { defaultSequentialPlanning: false })
+  let worker = await mountWorker(workerModule, { host })
+  let launches = 0
+  let tests = 0
+  setOrcaCliRunnerForTests(async () => ({ ok: true, result: { outcome: { kind: 'terminal', handle: 'term-' + ++launches } } }))
+  setTestRunnerForTests(async () => { tests++; return { exitCode: 0, stdout: 'passed', stderr: '' } })
+  setExecRunnerForTests(async () => ({ exitCode: 0, stdout: '', stderr: '' }))
+  try {
+    const writer = await worker.request('relay.runImplement', { relativePath })
+    assert.equal(writer.ok, true, writer.message)
+    await worker.deactivate()
+    worker = await mountWorker(workerModule, { host })
+    const early = await worker.request('relay.runReview', { relativePath })
+    assert.equal(early.ok, false)
+    assert.equal(tests, 0)
+    assert.equal(launches, 1)
+    writeHandoff(root, contract.id)
+    const fresh = await worker.request('relay.runReview', { relativePath })
+    assert.equal(fresh.ok, true, fresh.message)
+    assert.equal((await worker.request('relay.runReview', { relativePath })).ok, false)
+    assert.equal((await worker.request('relay.runImplement', { relativePath })).ok, false)
+    assert.equal(tests, 1)
+    assert.equal(launches, 2)
+  } finally {
+    await worker.deactivate()
+    setOrcaCliRunnerForTests(null)
+    setTestRunnerForTests(null)
+    setExecRunnerForTests(null)
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 })
+  }
+})
 
 test('a completed Codex reviewer automatically captures its wrapped verdict when the terminal finishes rendering', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'relay-codex-verdict-'))
@@ -479,7 +526,7 @@ test('large relay actions use the saved file, preserve small unsaved edits, and 
     assert.match((await worker.request('relay.runImplement', { ...args, ...draft })).message, /editor and saved relay differ/)
   } finally {
     await worker.deactivate()
-    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    await rm(wsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 })
   }
 })
 
@@ -765,6 +812,14 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
     assert.ok(existsSync(path.join(wsDir, '.orca', 'relay', 'empty-input.turn.md')))
     assert.ok(existsSync(path.join(wsDir, '.orca', 'relay', '.gitignore')))
 
+    const finishWriter = (terminalId: string) => worker.emit('agent.status.changed', {
+      workspaceId: 'ws-test-1', paneKey: 'writer', terminalId, state: 'done', receivedAt: Date.now()
+    })
+    assert.equal((await worker.request('relay.runReview', { relayId: validContract.id })).ok, false)
+    writeHandoff(wsDir, validContract.id)
+    assert.equal((await worker.request('relay.runReview', { relayId: validContract.id })).ok, false,
+      'Even a matching receipt must wait for the running writer to finish')
+    await finishWriter(implRes.state.activeSession!.terminalId!)
     reviewerReportsPass = true
     const rejectedPass = await worker.request('relay.runReview', { relayId: validContract.id })
     assert.equal(rejectedPass.ok, false)
@@ -806,7 +861,13 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
       relayId: validContract.id
     })
     assert.equal(secondFix.ok, false)
-    assert.match(secondFix.message, /Fix round limit reached/)
+    assert.match(secondFix.message, /already running/)
+    await finishWriter(fixRes.state.activeSession!.terminalId!)
+    const premature = await worker.request('relay.runReview', { relayId: validContract.id })
+    assert.equal(premature.ok, false, 'A completed Implement receipt cannot release the subsequent Fix')
+    assert.match(premature.message, /Waiting for the writer/)
+    writeHandoff(wsDir, validContract.id)
+    assert.match((await worker.request('relay.convertCounterexampleAndFix', { relayId: validContract.id })).message, /Fix round limit reached/)
 
     // 7. Switch Reviewer to Interactive mode -> test agent.launch.before & agent.tool.before guard!
     const interactiveReviewContract = {
@@ -926,6 +987,15 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
       return { exitCode: 1, stdout: 'FAIL empty input test', stderr: '' }
     })
     const beforeDone = worker.posts.length
+    await worker.emit('agent.status.changed', { ...terminalEvent, state: 'done',
+      mainAgent: { state: 'working', stateStartedAt: Date.now() } })
+    const parentWorking = await worker.request('relay.getState', { selectRelayId: validContract.id })
+    assert.equal(parentWorking.activeSession?.state, 'working')
+    await worker.emit('agent.status.changed', { ...terminalEvent, state: 'done' })
+    const tooEarly = await worker.request('relay.runReview', { relayId: validContract.id })
+    assert.equal(tooEarly.ok, false)
+    assert.equal(automaticTestRuns, 0)
+    writeHandoff(wsDir, validContract.id)
     await Promise.all(Array.from({ length: 128 }, () => worker.emit('agent.status.changed', { ...terminalEvent, state: 'done' })))
     assert.equal(automaticTestRuns, 0, 'Acknowledgements must not wait for the reviewer')
     await waitUntil(() => worker.posts.slice(beforeDone).some(p => p.event === 'relay.stateChanged' &&

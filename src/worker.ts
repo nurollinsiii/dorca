@@ -675,6 +675,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   const refreshingModels = new Set<HarnessId>()
   let activeSession: ActiveSessionInfo | null = null
   let activeSessionContract: TurnContract | null = null
+  let verifyingWriter: string | null = null
   let headlessActionContract: TurnContract | null = null
   let operation: { owner: TurnContract; status: ContractOperation } | null = null
   let lastInteractiveSession: { session: ActiveSessionInfo; owner: TurnContract } | null = null
@@ -1251,16 +1252,38 @@ export default async function activate(orca: OrcaWorkerApi) {
   function writeTurnPromptFile(
     workspacePath: string,
     contractId: string,
-    content: string
+    content: string,
+    interactiveWriter = false
   ): string {
     workspaceFile(workspacePath, '.orca/relay/.gitignore', 'create', '*\n')
     const relPath = `.orca/relay/${validateRelayId(contractId)}.turn.md`
+    if (interactiveWriter) {
+      const token = randomUUID()
+      content = [
+        `<!-- Dorca writer handoff: ${token} -->`, content, '## Finish this turn',
+        'Finish all repository edits and wait for any delegated work.',
+        `As your last file edit, write exactly \`${token}\` to \`.orca/relay/${validateRelayId(contractId)}.ready\`.`,
+        'Then report the result. Dorca waits for this handoff before running verification and review.', ''
+      ].join('\n')
+    }
     workspaceFile(workspacePath, relPath, 'write', content)
     return relPath
   }
 
+  // The turn and receipt survive a worker restart. Older contracts have no receipt requirement.
+  async function writerHandedOff(root: string, id: string): Promise<boolean> {
+    const prefix = `.orca/relay/${validateRelayId(id)}`
+    if (!existsSync(path.join(root, prefix + '.turn.md'))) return true
+    const turn = await readWorkspaceFile(root, prefix + '.turn.md')
+    const token = /^<!-- Dorca writer handoff: ([a-f0-9-]{36}) -->\r?\n/.exec(turn)?.[1]
+    if (!token) return true
+    return existsSync(path.join(root, prefix + '.ready')) &&
+      (await readWorkspaceFile(root, prefix + '.ready')).trim() === token
+  }
+
   function cleanupTurnPromptFile(workspacePath: string, contractId: string): void {
     workspaceFile(workspacePath, `.orca/relay/${validateRelayId(contractId)}.turn.md`, 'remove')
+    workspaceFile(workspacePath, `.orca/relay/${validateRelayId(contractId)}.ready`, 'remove')
   }
 
   async function requireApprovedPlan(target: Awaited<ReturnType<typeof resolveTargetContract>>): Promise<void> {
@@ -1615,11 +1638,18 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
-  function interactiveWriterActive(workspaceId: string, relativePath: string | null, relayId: string): boolean {
-    return activeSession?.mode === 'interactive' && activeSession.state === 'working' &&
-      (activeSession.role === 'implement' || activeSession.role === 'fix') &&
-      activeSessionContract?.workspaceId === workspaceId && activeSessionContract.relativePath === relativePath &&
-      activeSessionContract.relayId === relayId
+  function currentInteractiveRole(workspaceId: string, relativePath: string | null, relayId: string) {
+    if (activeSession?.mode === 'interactive' && activeSession.state !== 'done' && activeSession.state !== 'canceled' &&
+        activeSessionContract?.workspaceId === workspaceId && activeSessionContract.relativePath === relativePath &&
+        activeSessionContract.relayId === relayId) return activeSession.role
+    return null
+  }
+
+  async function interactiveTurnInProgress(target: Awaited<ReturnType<typeof resolveTargetContract>>) {
+    if (currentInteractiveRole(target.workspaceId, target.relativePath, target.contract.id)) return true
+    return activeSession?.awaitingHandoff && activeSessionContract?.workspaceId === target.workspaceId &&
+      activeSessionContract.relativePath === target.relativePath && activeSessionContract.relayId === target.contract.id &&
+      !await writerHandedOff(target.workspacePath, target.contract.id)
   }
 
   function testResultKey(workspaceId: string, relativePath: string, relayId: string) {
@@ -1649,7 +1679,9 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
     const policy = await testPolicy(workspaceId, workspacePath, kind)
     const run = testRunnerForTests ?? (policy.mode === 'local' ? runLocalVerification : runIsolatedTests)
-    const writerActive = operation?.status.kind === 'verify' && interactiveWriterActive(workspaceId, relativePath, contract.id)
+    const role = currentInteractiveRole(workspaceId, relativePath, contract.id)
+    const writerActive = operation?.status.kind === 'verify' && (role === 'implement' || role === 'fix' ||
+      !await writerHandedOff(workspacePath, contract.id))
     const output = await run(workspacePath, rawTestCommand, policy, signal)
     throwIfAborted(signal)
     const evidence = summarizeTestOutput(output.stdout, output.stderr)
@@ -2012,6 +2044,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     const cancelable = beginCancelableSignal(signal)
     try {
       const target = await resolveTargetContract(input)
+      if (await interactiveTurnInProgress(target)) {
+        busy = false
+        return actionInProgress()
+      }
       trackOperation(target, 'implement')
       await requireApprovedPlan(target)
       const check = validateContractForImplement(target.contract)
@@ -2045,7 +2081,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         contract: updated,
         contractRelativePath: writtenPath
       })
-      const turnFileRelPath = writeTurnPromptFile(target.workspacePath, updated.id, turnPrompt)
+      const turnFileRelPath = writeTurnPromptFile(target.workspacePath, updated.id, turnPrompt, updated.implementMode === 'interactive')
 
       if (updated.implementMode === 'headless') {
         await startHeadlessTurn({
@@ -2120,6 +2156,20 @@ export default async function activate(orca: OrcaWorkerApi) {
     const cancelable = continuation?.cancelable ?? beginCancelableSignal(signal)
     try {
       const target = await resolveTargetContract(input, continuation)
+      const handedOff = await writerHandedOff(target.workspacePath, target.contract.id)
+      const role = currentInteractiveRole(target.workspaceId, target.relativePath, target.contract.id)
+      if (role === 'review') {
+        busy = false
+        return actionInProgress()
+      }
+      if (!handedOff || role === 'implement' || role === 'fix') {
+        busy = false
+        const message = 'Waiting for the writer to finish. Open its Orca tab to check the final handoff in the turn instructions.'
+        return { ok: false, message, state: await publishState() }
+      }
+      if (activeSession?.mode === 'interactive' && activeSession.role !== 'review' &&
+          activeSessionContract?.workspaceId === target.workspaceId && activeSessionContract.relayId === target.contract.id &&
+          activeSessionContract.relativePath === target.relativePath) verifyingWriter = activeSession.terminalId
       trackOperation(target, 'review')
       const { writtenPath: contractPath } = contractDocument(target.relativePath, target.contract)
       const expectedHash = target.relativePath
@@ -2196,6 +2246,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         reviewingContract.id,
         turnPrompt
       )
+      verifyingWriter = null
 
       if (reviewingContract.reviewMode === 'headless') {
         const out = await runHeadlessTurn({
@@ -2273,6 +2324,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     } catch (err) {
       return handleActionError(err, cancelable.signal)
     } finally {
+      verifyingWriter = null
       cancelable.cleanup()
       busy = false
     }
@@ -2287,6 +2339,11 @@ export default async function activate(orca: OrcaWorkerApi) {
     lastError = null
     try {
       const target = await resolveTargetContract(input, completion)
+      const role = currentInteractiveRole(target.workspaceId, target.relativePath, target.contract.id)
+      if (role === 'implement' || role === 'fix' ||
+          !await writerHandedOff(target.workspacePath, target.contract.id)) {
+        return { ok: false, message: 'Wait for the writer to finish, then run Review on its completed edits.', state: await buildState() }
+      }
       let verdict: ReviewVerdict | null = input?.verdict ?? null
 
       if (!verdict && input?.rawText) {
@@ -2329,6 +2386,10 @@ export default async function activate(orca: OrcaWorkerApi) {
         verdict,
         expectedHash: raw === null ? undefined : hashText(raw)
       })
+      if (role === 'review' && activeSession && activeSessionContract) {
+        activeSession = { ...activeSession, state: 'done' }
+        lastInteractiveSession = { session: activeSession, owner: activeSessionContract }
+      }
       lastNotice = `Captured Review verdict: ${applied.contract.review.verdict}.`
       const state = await publishState(target.relativePath ?? undefined)
       return {
@@ -2357,6 +2418,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     let fixAttempts: Record<string, FixAttempt> | undefined
     try {
       const target = await resolveTargetContract(input)
+      if (await interactiveTurnInProgress(target)) {
+        busy = false
+        return actionInProgress()
+      }
       trackOperation(target, 'fix')
       const expectedHash = target.relativePath && target.contract.implementMode === 'headless'
         ? hashText(workspaceFile(target.workspacePath, target.relativePath, 'read'))
@@ -2389,7 +2454,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         contract: updated,
         contractRelativePath: writtenPath
       })
-      const turnFileRelPath = writeTurnPromptFile(target.workspacePath, updated.id, turnPrompt)
+      const turnFileRelPath = writeTurnPromptFile(target.workspacePath, updated.id, turnPrompt, updated.implementMode === 'interactive')
       // A failed headless Fix may edit files before it exits. Keep its prior evidence for diagnosis,
       // but require a fresh full result even if the runner never completes the contract transition.
       if (priorTest && target.contract.lastTestStatus.endsWith(' @ ' + priorTest.ranAt)) {
@@ -2503,7 +2568,8 @@ export default async function activate(orca: OrcaWorkerApi) {
         throw new Error('Finish implementation and review before accepting the contract.')
       }
       if (input.decision === 'accept') {
-        if (interactiveWriterActive(target.workspaceId, target.relativePath, target.contract.id)) {
+        const role = currentInteractiveRole(target.workspaceId, target.relativePath, target.contract.id)
+        if (role === 'implement' || role === 'fix' || !await writerHandedOff(target.workspacePath, target.contract.id)) {
           throw new Error('Finish the active agent turn before accepting this contract.')
         }
         const run = await readTestResult(target.workspaceId, target.relativePath, target.contract.id)
@@ -2941,13 +3007,13 @@ export default async function activate(orca: OrcaWorkerApi) {
       const session = activeSession
       const owner = activeSessionContract
       if (activeActionAbort || !session || !owner || session.mode !== 'interactive' ||
-          (session.state !== 'working' && session.state !== 'waiting' && session.state !== 'blocked') ||
+          (session.state !== 'working' && session.state !== 'waiting' && session.state !== 'blocked' && !session.awaitingHandoff) ||
           input.terminalId !== session.terminalId || input.workspaceId !== owner.workspaceId ||
           input.relativePath !== owner.relativePath || input.relayId !== owner.relayId ||
           !orca.host.has('terminal.close')) {
         return { ok: false, message: 'Open the matching Orca agent tab to stop it.' }
       }
-      const stopped = { ...session, state: 'canceled' as const }
+      const stopped = { ...session, state: 'canceled' as const, awaitingHandoff: false }
       activeSession = stopped
       try {
         await orca.host.call('terminal.close', { terminalId: input.terminalId })
@@ -2956,6 +3022,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         return { ok: false, message: sanitizeUntrustedText(err instanceof Error ? err.message : String(err), 400) }
       }
       if (activeSession === stopped) activeSession = { ...stopped, terminalId: null }
+      if (session.role !== 'review' && owner.workspacePath) cleanupTurnPromptFile(owner.workspacePath, owner.relayId)
       if (lastInteractiveSession?.session.terminalId === input.terminalId) lastInteractiveSession = null
       lastNotice = 'Stopped the Orca agent tab.'
       await publishState()
@@ -3042,14 +3109,17 @@ export default async function activate(orca: OrcaWorkerApi) {
   function scheduleCompletion() {
     if (!pendingCompletion || activeActionAbort) return
     const completion = pendingCompletion
-    pendingCompletion = null
     const { session, terminalId, owner } = completion
     if (completingTerminals.has(terminalId)) return
+    pendingCompletion = null
     completingTerminals.add(terminalId)
     setTimeout(() => {
       void finishInteractiveSession(session, terminalId, owner)
         .catch(error => orca.log('Dorca could not complete the interactive handoff: ' + String(error)))
-        .finally(() => completingTerminals.delete(terminalId))
+        .finally(() => {
+          completingTerminals.delete(terminalId)
+          scheduleCompletion()
+        })
     }, 0)
   }
 
@@ -3073,6 +3143,11 @@ export default async function activate(orca: OrcaWorkerApi) {
         }
       }
     } else if (!autoReviewedTerminals.has(terminalId)) {
+      if (!owner.workspacePath || !await writerHandedOff(owner.workspacePath, owner.relayId)) return
+      if (!stillDone()) return
+      activeSession = { ...session, awaitingHandoff: false }
+      lastInteractiveSession = { session: activeSession, owner }
+      scheduleRefresh('session')
       const { contract } = await resolveTargetContract(owner)
       if (stillDone() && !busy && !activeActionAbort && contract.autoReview &&
           (contract.phase === 'implement' || contract.phase === 'fix')) {
@@ -3084,11 +3159,24 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   orca.events.on('agent.status.changed', (payload) => {
     const terminalId = payload.terminalId
+    const main = payload.mainAgent
+    const state = main?.state === 'done' && main.outcome && main.outcome !== 'success' && main.outcome !== 'unconfirmed'
+      ? 'blocked' : main?.state ?? payload.state
+    if (terminalId && terminalId === verifyingWriter && state !== 'done') {
+      autoReviewedTerminals.delete(terminalId)
+      activeActionAbort?.abort()
+    }
     if (!terminalId || activeSession?.terminalId !== terminalId || activeSession.state === 'canceled') return
     const sessionId = payload.sessionId || activeSession.sessionId
-    if (activeSession.state === payload.state && activeSession.sessionId === sessionId) return
+    if (activeSession.state === state && activeSession.sessionId === sessionId) {
+      if (state === 'done' && activeSession.awaitingHandoff && activeSessionContract && !autoReviewedTerminals.has(terminalId)) {
+        pendingCompletion = { session: activeSession, terminalId, owner: activeSessionContract }
+        scheduleCompletion()
+      }
+      return
+    }
 
-    activeSession = { ...activeSession, sessionId, state: payload.state }
+    activeSession = { ...activeSession, sessionId, state, awaitingHandoff: activeSession.role !== 'review' && state === 'done' }
     const session = activeSession
     const owner = activeSessionContract
     if (session.mode === 'interactive' && owner) {

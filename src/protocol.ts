@@ -27,6 +27,7 @@ export interface ActiveSessionInfo {
   sessionId: string | null
   state: 'working' | 'waiting' | 'blocked' | 'canceled' | 'done' | 'idle'
   startedAt: number
+  awaitingHandoff?: boolean
 }
 
 export interface ContractOperation {

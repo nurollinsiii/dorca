@@ -200,6 +200,8 @@ export default function AgentRelayPanel() {
   const state = read(stateAtom)
   const newTitle = read(newTitleAtom)
   const isBusy = read(actionBusyAtom) || state.busy
+  const session = state.activeSession
+  const agentRunning = session?.mode === 'interactive' && session.state !== 'done' && session.state !== 'canceled'
   const contract = state.activeContract
   const suggestedFocus = contract ? suggestFocusedTestCommand(contract) : null
   const replanWithFindings = contract ? canReplanWithFindings(contract) : false
@@ -377,7 +379,7 @@ export default function AgentRelayPanel() {
                   variant="solid"
                   tone="accent"
                   icon="play"
-                  disabled={isBusy || needsApproval || !validateContractForImplement(contract).ok}
+                  disabled={isBusy || agentRunning || session?.awaitingHandoff || needsApproval || !validateContractForImplement(contract).ok}
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.runImplement', {
@@ -395,7 +397,7 @@ export default function AgentRelayPanel() {
                   size="sm"
                   variant="outline"
                   icon="search"
-                  disabled={isBusy || preImplementPlanning}
+                  disabled={isBusy || preImplementPlanning || agentRunning}
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.runReview', {
@@ -415,6 +417,8 @@ export default function AgentRelayPanel() {
                   icon="wrench"
                   disabled={
                     isBusy ||
+                    agentRunning ||
+                    session?.awaitingHandoff ||
                     needsApproval ||
                     contract.review.verdict !== 'FAIL' ||
                     !contract.review.counterexample ||
