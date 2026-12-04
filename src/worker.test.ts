@@ -15,7 +15,7 @@ test('a headless process receives EOF when its prompt is provided in argv', asyn
   assert.equal(result.stdout, 'Read the turn file.')
 })
 
-function createWorkspaceHost(wsPath: string, settings: Record<string, string | boolean> = {}) {
+function createWorkspaceHost(wsPath: string, settings: Record<string, string | boolean> = {}, terminalRows?: string[]) {
   return mockHost({
     settings,
     results: {
@@ -44,7 +44,7 @@ function createWorkspaceHost(wsPath: string, settings: Record<string, string | b
       'editor.open': { opened: true },
       'notifications.show': { delivered: true },
       'terminal.read': {
-        lines: [
+        lines: terminalRows ?? [
           'Running checks...',
           REVIEW_VERDICT_MARKER_START,
           JSON.stringify({
@@ -67,6 +67,58 @@ async function waitUntil(condition: () => boolean, message: string) {
     await new Promise(resolve => setTimeout(resolve, 15))
   }
 }
+
+test('a completed Codex reviewer automatically captures its wrapped verdict when the terminal finishes rendering', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-codex-verdict-'))
+  const file = path.join(root, 'capture.relay.md')
+  const contract = createDefaultRelayContract({
+    id: 'capture', phase: 'implement', reviewMode: 'interactive',
+    reviewer: { harness: 'codex', model: 'gpt-6.2-sol', effort: 'high' }
+  })
+  writeFileSync(file, serializeRelayMarkdown(contract))
+  const rows = ['› Review the turn file.', '• {', '  "verdict": "FAIL",']
+  const host = createWorkspaceHost(root, {}, rows)
+  const worker = await mountWorker(workerModule, { host })
+  const terminalId = 'term-codex-review'
+  setOrcaCliRunnerForTests(async () => ({ ok: true, result: { outcome: { kind: 'terminal', handle: terminalId } } }))
+  setTestRunnerForTests(async () => ({ exitCode: 1, stdout: '1 test failed', stderr: '' }))
+  setExecRunnerForTests(async () => ({ exitCode: 0, stdout: '', stderr: '' }))
+  const saved = () => parseRelayMarkdown(readFileSync(file, 'utf8')).contract!
+  try {
+    const result = await worker.request('relay.runReview', { relayId: contract.id })
+    assert.equal(result.ok, true, result.message)
+    const hook = await worker.hooks.fire('agent.launch.before', {
+      agent: 'codex', workspaceId: 'ws-test-1', workspaceKind: 'worktree', terminalId,
+      command: "codex '--approve-for-me' 'Read the turn file.'", env: {}
+    })
+    assert.equal(hook.kind, 'continue')
+    if (hook.kind === 'continue') {
+      assert.equal(hook.event.command.includes('--approve-for-me'), false)
+      assert.match(hook.event.command, /--sandbox read-only -a never/)
+    }
+    const event = { workspaceId: 'ws-test-1', paneKey: 'review', terminalId, receivedAt: Date.now() }
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
+    await waitUntil(() => host.callsOf('terminal.read').length > 0, 'Reviewer completion should trigger capture')
+    assert.equal(saved().review.verdict, 'PENDING')
+    rows.push('  "summary": "Coverage can appear complete', '  during an outage.",',
+      '  "evidence": "Regression test failed.",',
+      '  "counterexample": {"input":"one checkpoint","expected":"partial","actual":"complete","fileHint":"usage.py:12"}',
+      '  }', '› Ask Codex to do anything')
+    await waitUntil(() => saved().review.verdict === 'FAIL', 'A completed verdict should be saved automatically')
+    assert.equal(saved().review.summary, 'Coverage can appear complete during an outage.')
+    assert.equal(saved().review.counterexample?.fileHint, 'usage.py:12')
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
+    const again = await worker.request('relay.captureVerdict', { relayId: contract.id })
+    assert.equal(again.ok, true, again.message)
+    assert.equal(saved().handoffLog.filter(entry => entry.includes('[review] Verdict FAIL')).length, 1)
+  } finally {
+    setOrcaCliRunnerForTests(null)
+    setTestRunnerForTests(null)
+    setExecRunnerForTests(null)
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('startup and workspace notifications acknowledge before discovery, and terminal renames share one scan', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'relay-workspace-events-'))
