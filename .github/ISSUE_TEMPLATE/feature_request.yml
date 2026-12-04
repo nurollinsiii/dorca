@@ -7,7 +7,7 @@ body:
     id: problem
     attributes:
       label: Problem or Workflow Gap
-      description: What part of the Plan -> Implement -> Review -> Fix -> Gate loop in Orca could be smoother?
+      description: What part of the Plan → Approve → Implement → Review → Fix or Replan → Human Gate loop in Orca could be smoother?
     validations:
       required: true
 

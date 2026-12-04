@@ -6,20 +6,22 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping improve **Dorca**! Please include relevant sanitized plugin logs (`orca plugin logs nurollinsiii.dorca` or `local.dorca`) and never paste API keys, tokens, or sensitive credentials.
+        Thanks for helping improve **Dorca**! Please include relevant sanitized plugin logs (`orca plugin logs nurollinsiii.dorca` or the ID shown by `orca plugin inspect .` for a local load). Remove API keys, tokens, and other sensitive data before posting.
 
   - type: dropdown
     id: phase
     attributes:
       label: Affected Phase or Area
       options:
-        - Plan (.relay.md Gate)
+        - Sequential Planning / Refinement / Approval
         - Implement
         - Read-Only Review / Counterexample / Scope Drift
         - Fix Round
-        - Human Gate (Accept / Replan / Commit Handoff / Cancel)
+        - Human Gate / Replan with Findings / Commit Handoff
         - Custom .relay.md Editor
         - Sidebar Panel / Settings
+        - Verification / Docker Setup
+        - OpenRouter Key / Model Catalog / Usage
     validations:
       required: true
 
@@ -34,6 +36,7 @@ body:
         - Codex (codex)
         - Cursor CLI (cursor)
         - OpenCode (opencode)
+        - OpenRouter
         - Custom CLI
         - Tests / General UI
     validations:
@@ -51,7 +54,7 @@ body:
     id: description
     attributes:
       label: What happened?
-      description: Describe the expected behavior, what happened instead, execution mode (Interactive vs Headless), and test command if applicable.
+      description: Describe the expected behavior, what happened instead, the model and effort, execution mode, and test command when relevant.
     validations:
       required: true
 
@@ -59,5 +62,5 @@ body:
     id: diagnostics
     attributes:
       label: Plugin Logs & Sanitized Frontmatter
-      description: Paste relevant output from `orca plugin logs nurollinsiii.dorca` (or `local.dorca`) and optional YAML frontmatter from your `.relay.md` contract.
+      description: Paste sanitized output from `orca plugin logs nurollinsiii.dorca` (or the ID shown by `orca plugin inspect .` for a local load) and optional YAML frontmatter from your `.relay.md` contract.
       render: text

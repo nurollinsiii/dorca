@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Orca Plugin Directory Listing
-    url: https://orca.dev/plugins
-    about: View install instructions and release status on Orca's plugin directory.
+  - name: Dorca on Orca Community
+    url: https://orca.dev/plugins/nurollinsiii/dorca
+    about: Check listing status and installation instructions.

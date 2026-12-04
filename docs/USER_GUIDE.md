@@ -1,156 +1,108 @@
-# Dorca — Step-by-Step User Guide
+# Dorca user guide
 
-Welcome to **Dorca**, a sequential **Human-in-the-Loop (HITL)** agent orchestration plugin for **Orca ADE**. Instead of passing bloated multi-turn chat histories from one agent to another, Dorca uses **Git + a short `.relay.md` contract file** as the single shared source of truth between an **Implementer** (Session A) and a separate **Read-Only Reviewer** (Session B).
+Dorca uses a `.relay.md` contract to carry your brief and evidence through planning, implementation, read-only review, and a human decision. The editor is where you configure and approve the plan. The Dorca sidebar shows the active contract, agent status, and verification controls.
 
----
+## 1. Create a contract
 
-## Table of Contents
+In Orca, choose **+ → New Relay Contract**, use **+ New .relay.md** in the Dorca sidebar, or run **Dorca: Create Relay Contract (.relay.md)** from the command palette. Save the draft before running planning.
 
-1. [Core Concept: Why a Relay Loop?](#core-concept-why-a-relay-loop)
-2. [Step 1 — Create Your `.relay.md` Contract](#step-1--create-your-relaymd-contract)
-3. [Step 2 — Configure Agents, Models & Test Runner](#step-2--configure-agents-models--test-runner)
-4. [Step 3 — Pass the Plan Gate](#step-3--pass-the-plan-gate)
-5. [Step 4 — Run Implement (Clean Session A)](#step-4--run-implement-clean-session-a)
-6. [Step 5 — Run Read-Only Review (Clean Session B)](#step-5--run-read-only-review-clean-session-b)
-7. [Step 6 — Convert Counterexample & Capped Fix](#step-6--convert-counterexample--capped-fix)
-8. [Step 7 — Human Gate (Accept, Replan, Resume, Cancel)](#step-7--human-gate-accept-replan-resume-cancel)
-9. [Working with `.relay.md` & Plain `.md` Files](#working-with-relaymd--plain-md-files)
-10. [Tips & Best Practices](#tips--best-practices)
+Fill in the contract brief.
 
----
+- **Goal** describes the change you want.
+- **Scope** lists the files or directories the implementer can change. Review uses this list to flag scope drift.
+- **Edge Cases** lists concrete failures or boundary conditions to verify. Add at least one before implementation.
+- **Verification** holds the test command you want Dorca to run. Dorca can suggest a command for Node.js, PHP, or Python projects.
 
-## Core Concept: Why a Relay Loop?
+New contracts have blank briefs and use your saved agent defaults. **Start Fresh** makes a new contract alongside the current one. To use an existing Markdown file, open it in the Dorca editor and click **Initialize as Relay Contract**.
 
-Single-agent sessions often degrade over long conversations: context fills up, agents validate their own assumptions, and permission checks get lost. Dorca enforces clean handoffs:
+## 2. Plan and approve
 
-```text
-1. Plan (.relay.md) ──▶ 2. Implement (Agent A) ──▶ 3. Read-Only Review (Agent B)
-                                                           │
-                         5. Human Gate ◀── PASS ───────────┼──────── FAIL ──▶ 4. Capped Fix (0/1/2)
-                                                                                     │
-                                                                                     ▼
-                                                                             Re-run Review
-```
+Sequential Planning is on by default for new contracts. The planners inspect the repository, pass their findings to later turns, and produce a proposed implementation plan for you to approve.
 
-- **Agent A (Implementer)** starts cleanly with only the `.relay.md` contract.
-- **Agent B (Reviewer)** never sees Agent A's internal reasoning — it receives **only** the contract, a clean `git diff`, **real** test execution output, and any **Scope Drift** files outside `## Scope`.
-- If Agent B finds a bug, it returns a **structured counterexample** (`Input`, `Expected`, `Actual`, `File Hint`) instead of silently rewriting code.
+| Planning slot | Built-in preset |
+| --- | --- |
+| **Draft and revise** | Claude Code, `fable`, Extra high |
+| **Corroborate and critique** | Antigravity, `gemini-4-neon-high`, High |
+| **Challenge and synthesize** | Codex, `gpt-6.2-astra`, Max |
 
----
+Under **Planning agents**, uncheck either of the last two slots to skip it and keep its settings for later. Initial planning runs eight turns with all slots enabled, three with the drafter and critic, two with the drafter and synthesizer, or one with just the drafter. **Save Planning Defaults** saves both the settings and the checkboxes for future contracts. Orca’s **Sequential Planning for new contracts** setting controls whether new drafts start with this phase enabled.
 
-## Step 1 — Create Your `.relay.md` Contract
+1. Click **Run Planning**. Open **Agent contributions** to read each turn’s findings. If a turn stops, read the error and click **Resume Planning** to retry the unfinished turn. A changed brief or agent configuration starts a fresh sequence.
+2. Read the **Proposed plan**. Enter feedback and click **Refine Plan** to revise it with the enabled agents.
+3. Click **Approve Plan** when ready. Dorca saves it in the contract. Changes to the brief require fresh approval before implementation.
 
-You can create a contract in three ways:
+For a small task you can use **Turn Off Planning** when it is available. Use **Set up Sequential Planning** to add the phase to a contract that does not use it.
 
-1. **Sidebar Panel**: Open the **Dorca** panel in Orca's right sidebar, enter a short title (for example, `Add OAuth PKCE refresh mutex`), and click **`+ New .relay.md`**.
-2. **Command Palette**: Run **`Dorca: Create Relay Contract (.relay.md)`**.
-3. **Orca tab bar**: Select **+ → New Relay Contract**. Orca opens a blank draft with your saved defaults. Save it before running planning.
+## 3. Choose an implementer and reviewer
 
-Each new contract starts with an empty goal, scope, and edge cases. Use **Start Fresh** in the editor to open another blank contract while keeping the current one.
+The **Implementer** writes the changes from the approved plan. The **Reviewer** inspects the resulting work against the contract, approved plan, and test evidence. Choose the harness, model, and effort in each editor card, or use **Agents & Modes** in the sidebar.
 
-To turn existing Markdown into a task, open it in the Dorca editor and select **Initialize as Relay Contract**.
+- Pick a model from the editor menu or type the exact ID. The Claude Code picker includes pinned suggestions such as `claude-fable-5-2` and `claude-opus-5-5`. Your harness and account determine which models you can run.
+- **Harness default** lets the CLI or Orca choose its configured model. For Codex, Dorca can apply an effort override such as **High** with the default model. Antigravity model IDs with an effort suffix set that effort for the turn.
+- **Interactive Tab (Orca)** opens a session you can follow. **Headless JSON (Background)** runs without a new tab. OpenRouter also runs in the background. Watch the sidebar and contract for status and errors.
+- Set the default modes, harnesses, models, efforts, and fix limit in **Settings → Plugins → Dorca**. To use the CLI’s model in a default-model setting, enter `Harness default`. Your settings apply when you create a contract.
 
----
+### Use OpenRouter
 
-## Step 2 — Configure Agents, Models & Test Runner
+1. Open **OpenRouter key and usage** in the sidebar, enter your key, and click **Save key**. Orca stores it in the encrypted secret store for this Dorca installation.
+2. In **Agents & Modes**, choose **OpenRouter** for the Implementer or Reviewer. Click **Browse models** to load the key’s catalog and select a model, or type a model ID and click **Save model**. The roles can use different models. Fix uses the Implementer’s selection.
+3. Click **Refresh usage** to check the spending reported for that key. Dorca shows current UTC month spending and all-time spending when available, plus a monthly limit when configured.
 
-Configure routing per contract directly from either the **Sidebar Panel** (`Agents & Modes`) or inside the **Visual `.relay.md` Editor**:
+OpenRouter receives the turn prompt and requested workspace text during Implement and Fix. For Review it receives the contract, filtered Git evidence, and test results. Put credentials in the key field and keep private material out of files, prompts, and logs the model can receive.
 
-- **Implementer** & **Reviewer**: Pick independent CLI harnesses (**Antigravity (`agy`)**, **Gemini CLI**, **Claude Code**, **Codex**, **Cursor CLI**, **OpenCode**, or **Custom CLI**), models, and reasoning effort (`Default`, `Low`, `Medium`, `High`, `XHigh`, `Max`).
-  - *Recommended setup*: Use two different model families (for example, `claude-sonnet-5-5-high` implementing and `gemini-4-hydrogen-high` or `gemini-3.8-flash-low` reviewing) for genuinely independent verification.
-  - *Automatic effort reconciliation*: If you pick a model slug with a baked-in effort suffix (e.g., `gemini-3.8-flash-low`), Dorca syncs effort and omits conflicting `--effort` flags automatically.
-- **OpenRouter** — Open **OpenRouter key and usage** in the sidebar to save or replace your key. Select **OpenRouter** for the Implementer, Reviewer, or both. Enter a text model ID from your OpenRouter account and save it. You can also change the ID in the visual editor. OpenRouter uses headless execution. **Refresh usage** shows current spending for the saved key.
-- **Execution Modes**:
-  - **Interactive Tab (Orca)**: Opens a live terminal/chat tab in Orca so you can watch or steer the agent. Ideal for **Implement**.
-  - **Headless JSON (Background)**: Runs non-interactively in the background and parses structured JSON directly. Ideal for fast **Review** turns.
-- **Max Fix Rounds**: Choose `0`, `1` (recommended), or `2` rounds before forcing a Human Gate decision.
-- **Auto-Review when Implement finishes**: Toggle ON if you want Dorca to run tests and trigger **Review** automatically as soon as an interactive Implement/Fix session transitions to `done`.
-- **Test Command**: Dorca auto-detects Node/JS (`npm test`, `pnpm test`, `yarn test`, `bun test`, `vitest`, `jest`), PHP (`php artisan test`, `composer test`, `./vendor/bin/pest`, `./vendor/bin/phpunit`), and Python (`pytest`, `python -m unittest`, `uv run pytest`, `ruff`). You can edit the command inline and click **`Save Cmd`** (or press Enter).
+## Set up isolated verification
 
----
+Dorca needs a trusted Docker executable, a prepared Linux image, and a locally approved test command before it can run tests or collect Git evidence for Review. Use Docker Desktop in Linux container mode on Windows.
 
-## Step 3 — Pass the Plan Gate
+1. Prepare a local image with Git, your runtime, test runner, and dependencies already installed. Use an image you trust and can run offline as an unprivileged user. Direct any build output or caches the tests need to write to `/tmp`.
+2. Get the full image ID from your local Docker engine. Replace `my-project-tests:local` with your image’s tag.
 
-### Sequential Planning
+   ```sh
+   docker image inspect my-project-tests:local --format '{{.Id}}'
+   ```
 
-Sequential Planning is enabled for new contracts. The preset uses Claude Code (`fable`, Extra high), Antigravity (`gemini-4-neon-high`, High), and Codex (`gpt-6.2-astra`, Max). To change the preset for future tasks, edit the harness, model, and effort under **Planning agents** and click **Save Planning Defaults**. The Dorca plugin setting **Sequential Planning for new contracts** controls whether new drafts start with planning enabled.
+3. In **Settings → Plugins → Dorca**, set the following fields.
 
-**Run Planning** starts eight read-only turns when all three agents are enabled. Under **Planning agents**, uncheck **Corroborate and critique** or **Challenge and synthesize** to skip that agent. The editor updates the turn count and keeps the skipped agent's settings for later. **Save Planning Defaults** also saves which agents are enabled.
+   | Setting | Value |
+   | --- | --- |
+   | **Docker CLI for isolated tests** | The absolute path to the Docker executable outside your project. On Windows, use the native `docker.exe` path. |
+   | **Local Linux test image** | The full `sha256:` image ID printed above. |
+   | **Approved verification command** | The same command as the contract’s **Verification** command, for example `npm test`. |
+   | **Main Git directory for linked worktrees** | For a linked worktree, use the absolute Git directory of the main checkout. Run `git rev-parse --path-format=absolute --git-common-dir` in the worktree to find it. Use a path native to the machine hosting Orca. |
 
-The editor shows each contribution, the current turn, and any failure details. **Resume Planning** retries the unfinished turn for the same brief. Changing the brief or planning agents starts a new sequence.
+4. Save the contract command, then click **Run Tests** under **Verification**. Check the result before launching Review.
 
-Read the **Proposed plan** and select **Approve Plan**, or enter feedback and select **Refine Plan** for another pass with the enabled agents. Approval saves the synthesis to the contract. **Run Implement** is a separate action and passes that plan to the implementer.
+The test container mounts your workspace read-only and runs without a network. In a linked worktree, the approved main Git directory is also mounted read-only for Git evidence collection. Dorca rejects unsupported commands and shell operators in the verification command.
 
-### Contract fields
+### Host Python for contract files
 
-Before **`Run Implement`** unlocks, your `.relay.md` contract must contain:
+Dorca uses host Python for workspace file operations. It looks for `/usr/bin/python3` on Linux or macOS and the per-user Python 3.13 installation on Windows. If your interpreter is elsewhere, set `AGENT_RELAY_PYTHON` in Orca’s host environment to its absolute path outside the workspace, then restart Orca.
 
-1. A real **`## Goal`** (not the default placeholder).
-2. **`## Scope`** listing target files/modules and non-goals (used later to detect out-of-scope edits).
-3. At least **1 real Edge Case** under **`## Edge Cases`** (so both agents know concrete failure modes that tests must verify).
+## 4. Implement and review
 
----
+1. Click **Run Implement**. Dorca writes the handoff to `.orca/relay/<id>.turn.md` and launches the selected implementer. For an interactive turn, **Resume Session** opens or focuses the last agent session.
+2. When implementation finishes, click **Run Read-Only Review**, or use **Auto-Review on Done** to run it automatically after an interactive Implement or Fix turn.
+3. Dorca collects staged and unstaged diffs, flags changes outside **Scope**, and runs verification. The reviewer receives this evidence with the contract and approved plan.
+4. Read the **Review Verdict** and **Verification** status. **Tests FAIL** means the test command returned an unsuccessful result. **Verdict PENDING** means Dorca has yet to record a reviewer verdict. In headless mode, Dorca records a verdict after the reviewer exits successfully and returns valid JSON. For interactive review, Dorca attempts to capture the verdict when the session finishes. Use **Capture Verdict** or **Paste Verdict JSON** if it needs help.
 
-## Step 4 — Run Implement (Clean Session A)
+## 5. Fix, replan, or accept
 
-Click **`Run Implement`** in the sidebar panel or Visual Editor:
+- **Convert & Fix** is for a concrete counterexample that fits the plan. Dorca adds an unchecked regression edge case and starts a Fix with the current Implementer. Re-run Review after the fix. The contract’s limit is zero, one, or two Fix rounds.
+- **Replan with Findings** is for a plan mismatch, new scope, or a decision you want the planning agents to revisit. After an approved plan has reached implementation, this action returns the contract to planning and captures the previous plan, review verdict and counterexample, matching saved test output, and available Git evidence. Expand **Findings from the previous implementation** to inspect it. Run planning again, approve the revised plan, and then implement it.
+- **Replan** returns a contract to planning so you can revise its brief. **Cancel** stops an active Dorca operation, including background planning, tests, and headless turns.
+- **Accept** closes the contract at the Human Gate. Check the verdict and test result before accepting, especially if the Fix limit has been reached. Dorca removes the temporary handoff and prepares a **Commit Handoff** message you can copy into your own commit.
 
-1. Dorca writes a focused turn file at `.orca/relay/<id>.turn.md`.
-2. In **Interactive Tab** mode, Orca opens a clean agent session pointing to that `.turn.md` file.
-3. Click **Focus Terminal** (or **Resume Session**) anytime to jump to that session.
-4. If **Auto-Review when Implement finishes** is enabled, Phase 5 starts automatically once the Implementer finishes.
+## Troubleshooting
 
----
+| What you see | What to check |
+| --- | --- |
+| Dorca panel is missing or the contract opens as ordinary Markdown | Enable Dorca in **Settings → Plugins**, open the panel or run **Dorca: Focus Pipeline Panel**, and select the Dorca editor for the `.relay.md` file. |
+| **Run Implement** is disabled | Save a clear goal and at least one edge case. With Sequential Planning enabled, run it and approve the plan for the current brief. |
+| **The contract test command must match the command approved** | Match the contract command to **Approved verification command** in Dorca settings, then click **Run Tests**. |
+| Docker or Git evidence setup is blocked | Check the absolute Docker executable path, Linux engine, local image ID, and the main Git directory if you are in a linked worktree. |
+| A CLI rejects the selected model or effort | Try **Harness default**, or choose a model and effort supported by your authenticated harness. Check the agent’s output for the exact error. |
+| Review stopped quickly or still shows **PENDING** | Read the Dorca error banner. Run **Run Tests** by itself to check verification, then retry Review. For an interactive reviewer, check the terminal and capture its verdict after it ends. |
+| Planning stopped on one turn | Read the error beneath the turn status, fix the harness or model issue, then use **Resume Planning**. |
+| OpenRouter model or usage is unavailable | Check that this Dorca installation has a saved key and that the key can access the selected model. Use **Refresh usage** or **Browse models** to check the provider response. |
 
-## Step 5 — Run Read-Only Review (Clean Session B)
-
-Click **`Run Review`** (or let Auto-Review run):
-
-1. Dorca collects:
-   - `git diff --stat` and a filtered `git diff` (excluding noisy lockfiles such as `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `composer.lock`, `Cargo.lock`, `poetry.lock`, `uv.lock`, plus `dist/**` and `.orca/**`).
-   - **Scope Drift**: Any modified files not referenced in `## Scope` are flagged both in the UI (**Scope Drift** callout) and in the Reviewer prompt (`## Scope Drift Warning`).
-   - **Real Test Output**: Executes your contract's `testCommand` (never trusted blindly from chat claims).
-2. Sends `[Contract + git diff + real test output + Scope Drift]` to the Reviewer:
-   - **Headless JSON mode**: Automatically parses the structured JSON verdict (`PASS` or `FAIL`) and updates `.relay.md`.
-   - **Interactive Tab mode**: Enforces read-only safety via `--mode plan` / `--sandbox` and `agent.tool.before` (blocking file write tools, output redirections `>`, PowerShell/POSIX file mutators, `git` state changes, and inline `-e`/`-c` writes, while still allowing read-only inspection commands like `git diff | head`). Click **`Capture Verdict`** (or paste JSON in the editor) when the interactive Reviewer finishes.
-
----
-
-## Step 6 — Convert Counterexample & Capped Fix
-
-When a Review verdict is **`FAIL`**:
-
-1. Inspect the structured **Counterexample** card (`File Hint`, `Input`, `Expected`, `Actual`).
-2. Click **`Convert & Fix`** (e.g. `Convert & Fix (0/1)`):
-   - Marks `Converted to Test: true` in `.relay.md`.
-   - Appends an explicit unchecked regression target `- [ ] Regression [Fix 1/1] ...` into `## Edge Cases`.
-   - Increments `fixRound` and launches a clean Fix session with the Implementer targeting that counterexample.
-3. Once fixed, re-run **Review** to confirm **`PASS`**.
-
----
-
-## Step 7 — Human Gate (Accept, Replan, Resume, Cancel)
-
-At any point during `Review` / `Fix` / `Gate`:
-
-- **`Accept`**: Marks the contract phase as `accepted`, deletes the temporary `.orca/relay/<id>.turn.md` file, and generates a ready-to-copy **Commit Handoff** message (with `feat:` / `fix:` summary + last test verification status) in both the Sidebar Panel and Visual Editor.
-- **`Replan with Findings`**: Returns an implemented contract to planning. It captures the prior approved plan, review verdict and counterexample, the saved verification result, and available Git evidence. Open **Findings from the previous implementation** to see what the planners will receive. Select **Run Planning**, then approve the revised plan before running implementation again.
-- **`Replan`**: Returns other contracts to planning so you can revise Goal, Scope, or Edge Cases.
-- **`Resume Session`**: Re-opens or focuses the last interactive agent session.
-- **`Cancel`**: Immediately aborts an active test run, headless CLI execution, or pending interactive launch (killing child process trees cleanly on Windows/POSIX without launching subsequent phases).
-
----
-
-## Working with `.relay.md` & Plain `.md` Files
-
-- `.relay.md` files open in the **Visual Dorca Editor** by default (`priority: "default"`).
-- You can always switch to Orca's raw **Markdown/Source** view — editing either side preserves unknown `##` sections (`extraSections`) and original line endings (`LF` / `CRLF`).
-- Worker updates (like **Run Tests** or **Review Verdict**) write directly to disk and sync the Visual Editor view without leaving the tab falsely marked as dirty/unsaved.
-
----
-
-## Tips & Best Practices
-
-- **Keep contracts short**: 1 focused feature or bug per `.relay.md` file yields dramatically better Reviewer accuracy than multi-ticket mega-specs.
-- **Keep `## Scope` explicit**: List the target directories or filenames in `## Scope` so **Scope Drift** immediately alerts you when an agent edits unrelated modules.
-- **Set Workspace Defaults Once**: Configure your favorite Implementer/Reviewer pair, default modes, and `Auto-Review on Implement Done` under **Orca Settings → Plugins → Dorca**.
+Use Orca’s source mode to edit the raw Markdown. The Dorca editor round-trips custom sections and line endings. For help, include your versions and sanitized errors in a [Dorca issue](https://github.com/nurollinsiii/dorca/issues/new/choose).
