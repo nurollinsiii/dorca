@@ -4,7 +4,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, 
 import os from 'node:os'
 import path from 'node:path'
 import { workspaceFile } from './workspace-files'
-import { runIsolatedTests, sandboxInvocation } from './test-sandbox'
+import { resolveWorktreeGitPath, runIsolatedTests, sandboxInvocation } from './test-sandbox'
 import { localVerificationInvocation, runLocalVerification } from './test-host'
 
 test('file broker preserves ordinary contracts and refuses linked files and directories', () => {
@@ -117,6 +117,16 @@ test('live Docker verification with a prepared Node and Git image', async (t) =>
   }
 })
 
+test('Windows resolves both Linux Git references from the WSL worktree', { skip: process.platform !== 'win32' }, () => {
+  const root = String.raw`\\wsl.localhost\Ubuntu\home\dev\checkout`
+  const admin = String.raw`C:\repos\main\.git\worktrees\feature`
+  assert.equal(resolveWorktreeGitPath(root, root, '/mnt/c/repos/main/.git/worktrees/feature'), admin)
+  assert.equal(resolveWorktreeGitPath(root, admin, '/home/dev/checkout/.git'), path.join(root, '.git'))
+  assert.equal(resolveWorktreeGitPath(root, root, '../main/.git/worktrees/feature'), path.resolve(root, '../main/.git/worktrees/feature'))
+  assert.equal(resolveWorktreeGitPath(root, root, '/home/dev/main/.git/worktrees/feature'),
+    path.resolve(root, '../main/.git/worktrees/feature'))
+})
+
 test('linked Git metadata requires an approved common directory and is mounted only for Git', () => {
   const fixture = mkdtempSync(path.join(os.tmpdir(), 'relay-worktree-test-'))
   try {
@@ -135,6 +145,8 @@ test('linked Git metadata requires an approved common directory and is mounted o
     assert.ok(args.includes('--git-dir=/relay-git/worktrees/feature'))
     const testArgs = sandboxInvocation(root, 'npm test', approved, 'fixture').args
     assert.equal(testArgs.some(arg => arg.includes('/relay-git')), false)
+    writeFileSync(path.join(admin, 'gitdir'), path.join(fixture, 'other', '.git'))
+    assert.throws(() => sandboxInvocation(root, 'npm test', approved, 'fixture', ['status']), /does not identify this worktree/)
   } finally {
     rmSync(fixture, { recursive: true, force: true })
   }

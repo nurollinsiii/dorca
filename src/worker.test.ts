@@ -122,6 +122,38 @@ test('verification approval binds the exact saved command and selected workspace
   }
 })
 
+test('background verification acknowledges before pytest exits and preserves a concurrent contract edit', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dorca-long-verify-'))
+  const file = path.join(root, 'task.relay.md')
+  const contract = createDefaultRelayContract({ id: 'long-verify', testCommand: 'pytest' })
+  writeFileSync(file, serializeRelayMarkdown(contract))
+  const host = createWorkspaceHost(root, { testTimeoutMinutes: '15', approvedTestCommand: 'pytest' })
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    setTestRunnerForTests(async (_root, _command, policy) => {
+      assert.equal(policy.testTimeoutMinutes, 15)
+      await pending
+      return { exitCode: 0, stdout: 'Completed', stderr: '' }
+    })
+    const started = await worker.request('relay.runTests', { relativePath: 'task.relay.md', background: true })
+    assert.equal(started.ok, true)
+    assert.deepEqual(started.state.operation, { kind: 'verify', state: 'running' })
+    const edited = serializeRelayMarkdown({ ...contract, title: 'Edited during verification' })
+    writeFileSync(file, edited)
+    finish()
+    await waitUntil(() => worker.posts.some(p => p.event === 'relay.stateChanged' &&
+      (p.payload as { operation?: { state: string } }).operation?.state === 'failed'), 'The conflicting write should be reported')
+    assert.equal(readFileSync(file, 'utf8'), edited)
+  } finally {
+    finish()
+    setTestRunnerForTests(null)
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('sequential planning resumes after a failed turn, refines the plan and gates implementation on approval', async () => {
   const wsDir = mkdtempSync(path.join(tmpdir(), 'agent-relay-planning-'))
   const host = createWorkspaceHost(wsDir)
@@ -785,15 +817,16 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
           )
         })
     )
-    const reviewPending = worker.request('relay.runReview', { relayId: validContract.id })
+    const acknowledged = await worker.request('relay.runReview', { relayId: validContract.id, background: true })
+    assert.equal(acknowledged.ok, true, acknowledged.message)
+    assert.deepEqual(acknowledged.state.operation, { kind: 'review', state: 'running' })
     await verifying
     const cancelRes = await worker.request('relay.cancelAction')
     assert.equal(cancelRes.ok, true)
-    const canceledReviewRes = await reviewPending
-    assert.equal(canceledReviewRes.ok, false)
     assert.equal(cancelSignalSeen, true)
-    assert.equal(canceledReviewRes.state.lastError, null)
-    assert.deepEqual(canceledReviewRes.state.operation, { kind: 'review', state: 'stopped' })
+    const canceledReview = await worker.request('relay.getState')
+    assert.equal(canceledReview.lastError, null)
+    assert.deepEqual(canceledReview.operation, { kind: 'review', state: 'stopped' })
     assert.equal(host.callsOf('agent.launch').length, launchesBeforeCancel)
 
     const diskParsed = parseRelayMarkdown(readFileSync(path.join(wsDir, relPath), 'utf8'))

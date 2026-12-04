@@ -97,8 +97,9 @@ Docker is the default. Review collects Git evidence in one container, then runs 
    | --- | --- |
    | **Docker CLI for isolated tests** | The absolute path to the Docker executable outside your project. On Windows, use the native `docker.exe` path. |
    | **Local Linux test image** | The full `sha256:` image ID printed above. |
+   | **Docker test timeout (minutes)** | Defaults to 2. Choose a longer limit for a large suite. You can stop verification from the contract while it runs. |
    | **Approved verification command** | Optional default for Docker. A workspace approval from the sidebar takes precedence. |
-   | **Main Git directory for linked worktrees** | For a linked worktree, use the absolute Git directory of the main checkout. Run `git rev-parse --path-format=absolute --git-common-dir` in the worktree to find it. Use a path native to the machine hosting Orca. |
+   | **Main Git directory for linked worktrees** | For a linked worktree, use the absolute Git directory of the main checkout. Run `git rev-parse --path-format=absolute --git-common-dir` in the worktree to find it. Use a path native to the machine hosting Orca. For a Windows host, a result such as `/mnt/c/repos/app/.git` corresponds to `C:\repos\app\.git`. |
 
 4. In the sidebar, select **Approve in Docker**. Click **Run Tests** and check the result before launching Review.
 

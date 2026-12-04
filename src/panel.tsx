@@ -394,7 +394,7 @@ export default function AgentRelayPanel() {
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.runReview', {
-                        background: contract.reviewMode === 'headless' || contract.reviewer.harness === 'openrouter',
+                        background: true,
                         workspaceId: state.workspaceId ?? undefined,
                         relayId: contract.id,
                         relativePath: state.activeRelativePath ?? undefined
@@ -821,6 +821,8 @@ export default function AgentRelayPanel() {
                     onPress={() =>
                       void runAction(() =>
                         plugin.request('relay.runTests', {
+                          background: true,
+                          workspaceId: state.workspaceId ?? undefined,
                           relayId: contract.id,
                           relativePath: state.activeRelativePath ?? undefined
                         })
