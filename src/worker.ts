@@ -50,11 +50,13 @@ import {
   canReplanWithFindings,
   getPlanningSteps,
   buildPlanningPrompt,
+  formatPlanningAnswers,
   parsePlanningOutput,
   parsePlanningConfig,
   planningBrief,
   type PlanningAgent,
   type PlanningContribution,
+  type PlanningQuestion,
   type PlanningProgress
 } from './planning'
 import {
@@ -103,7 +105,7 @@ type PlanningRun = {
   feedback: string
   initialDepth?: 'focused' | 'deep'
   skipRevision?: true
-  clarificationQuestions?: string[]
+  clarificationQuestions?: PlanningQuestion[]
   clarificationAnswer?: string
   currentAgent?: PlanningAgent
   startedAt?: number
@@ -1233,8 +1235,15 @@ export default async function activate(orca: OrcaWorkerApi) {
       const saved = await readPlanningRun(key)
       const prev = saved?.brief === brief && (diskBrief === saved.initialDiskBrief || diskBrief === brief)
         ? saved : null
-      const feedback = typeof input?.feedback === 'string' ? sanitizeMultilineOutput(input.feedback, 4_000).trim() : ''
       const awaitingClarification = Boolean(prev?.clarificationQuestions?.length)
+      let feedback = typeof input?.feedback === 'string' ? sanitizeMultilineOutput(input.feedback, 4_000).trim() : ''
+      if (input?.answers) {
+        if (!prev || (!awaitingClarification && (!input.proposalToken || input.proposalToken !== planningProposalToken(prev)))) {
+          throw new Error('These questions are no longer pending. Check the current planning step.')
+        }
+        const pending = awaitingClarification ? prev.clarificationQuestions : prev.contributions.at(-1)?.proposal?.openQuestions
+        feedback = formatPlanningAnswers(pending ?? [], input.answers)
+      }
       if (awaitingClarification && !feedback) {
         throw new Error('Answer the draft questions to continue planning.')
       }

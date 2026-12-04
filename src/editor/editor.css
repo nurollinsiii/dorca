@@ -316,6 +316,58 @@ html.light button.relay-btn.stop {
   align-items: center;
 }
 
+.relay-questions {
+  padding: 14px;
+  border: 1px solid var(--orca-border, #454956);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.relay-question-choices {
+  min-width: 0;
+  padding: 0;
+  margin: 0 0 12px;
+  border: 0;
+}
+
+.relay-question-choices legend {
+  max-width: 100%;
+  padding: 0;
+  margin-bottom: 12px;
+  font-size: 15px;
+}
+
+.relay-question-count,
+.relay-answer-explanation {
+  display: block;
+  color: var(--orca-muted-foreground, #a5acb9);
+  font-size: 12px;
+}
+
+.relay-question-count {
+  margin-bottom: 4px;
+}
+
+.relay-answer-choice {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border: 1px solid var(--orca-border, #454956);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.relay-answer-choice input { flex: none; margin: 0; }
+.relay-answer-choice:has(:checked) { border-color: var(--orca-ring, #609ef7); }
+.relay-recommended {
+  display: inline-block;
+  margin-inline-start: 8px;
+  color: var(--orca-primary, #80b0ff);
+  font-size: 12px;
+}
+
 button.relay-btn {
   appearance: none;
   border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.18));

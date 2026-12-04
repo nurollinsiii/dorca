@@ -2,7 +2,7 @@ import type { OpenRouterUsage } from './openrouter'
 import type { HarnessInfo, ModelOption, RelayTurnRole } from './harnesses'
 import type { RelayContract, RelayPhase, ReviewVerdict } from './relay-format'
 import type { EffortLevel, ExecutionMode, HarnessId, MaxFixRounds } from './security'
-import type { PlanningProgress, ProposedField } from './planning'
+import type { PlanningAnswer, PlanningProgress, ProposedField } from './planning'
 
 export const OPENROUTER_SECRET = 'openrouterApiKey'
 
@@ -97,6 +97,8 @@ export interface RelayContractActionInput {
 
 export interface RelayRunPlanningInput extends RelayContractActionInput {
   feedback?: string
+  answers?: PlanningAnswer[]
+  proposalToken?: string
 }
 
 export interface RelayApprovePlanInput extends RelayContractActionInput {

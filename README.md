@@ -8,14 +8,14 @@ Dorca builds on Carlos Manuel Díaz’s [Agent Relay](https://github.com/CarlosM
 
 ## Install
 
-Dorca v0.3.1 includes the workflow stoplight and supports Antigravity in WSL workspaces. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.3.1) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
+Dorca v0.4.0 adds guided planning questions to the contract editor. Choose a suggested answer, see why the planner recommends it, or write your own. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.4.0) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
 
-In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.3.1`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
+In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.4.0`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
 
 You can also install from the CLI.
 
 ```sh
-orca plugin install nurollinsiii/dorca@v0.3.1
+orca plugin install nurollinsiii/dorca@v0.4.0
 ```
 
 ## Quick start
@@ -41,6 +41,12 @@ The Orca plugin page features these planning and review screenshots from a sampl
 The yellow **Your turn** state shows the next action. Describe the goal and choose your planning agents. Dorca can suggest the scope and edge cases after you click **Run Planning**.
 
 ![Dorca contract editor with a sample goal, scope, edge case, and three planning slots](./assets/dorca-sequential-planning.png)
+
+### Answer planning questions
+
+Review the planner’s recommendation, choose an alternative, or write your own answer. Use **Back** to change a choice before sending all answers together.
+
+![Question one of three in the contract editor with a recommended answer, two alternatives, a write-in option, and Back and Next buttons](./assets/dorca-planning-questions.png)
 
 ### Inspect a failed review
 
