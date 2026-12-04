@@ -2,7 +2,7 @@ import type { OpenRouterUsage } from './openrouter'
 import type { HarnessInfo, ModelOption, RelayTurnRole } from './harnesses'
 import type { RelayContract, RelayPhase, ReviewVerdict } from './relay-format'
 import type { EffortLevel, ExecutionMode, HarnessId, MaxFixRounds } from './security'
-import type { PlanningProgress } from './planning'
+import type { PlanningProgress, ProposedField } from './planning'
 
 export const OPENROUTER_SECRET = 'openrouterApiKey'
 
@@ -25,8 +25,13 @@ export interface ActiveSessionInfo {
   mode: 'interactive' | 'headless'
   terminalId: string | null
   sessionId: string | null
-  state: 'working' | 'waiting' | 'blocked' | 'done' | 'idle'
+  state: 'working' | 'waiting' | 'blocked' | 'canceled' | 'done' | 'idle'
   startedAt: number
+}
+
+export interface ContractOperation {
+  kind: 'plan' | 'implement' | 'review' | 'fix' | 'verify' | 'replan'
+  state: 'running' | 'stopped' | 'failed'
 }
 
 export interface TestRunResult {
@@ -35,6 +40,23 @@ export interface TestRunResult {
   exitCode: number | null
   passed: boolean
   outputExcerpt: string
+  contractId?: string
+  relativePath?: string
+}
+
+export interface VerificationApproval {
+  mode: 'docker' | 'local'
+  command: string
+  source: 'workspace' | 'settings'
+}
+
+export interface RelayApproveVerificationInput {
+  workspaceId: string
+  workspacePath: string
+  relativePath: string
+  relayId: string
+  command: string
+  mode: VerificationApproval['mode']
 }
 
 export interface RelayPluginState {
@@ -49,18 +71,22 @@ export interface RelayPluginState {
   modelsByHarness: Partial<Record<HarnessId, ModelOption[]>>
   activeSession: ActiveSessionInfo | null
   resumableSession?: ActiveSessionInfo | null
+  operation?: ContractOperation
+  canStopInteractive?: boolean
   lastTestRun: TestRunResult | null
+  verificationApproval?: VerificationApproval
   lastGitDiffSummary: string
   scopeDrift?: string[]
   planningProgress?: PlanningProgress
   suggestedCommitMessage?: string | null
   busy: boolean
+  backgroundTurnElsewhere?: boolean
   lastNotice: string | null
   lastError: string | null
 }
 
 export interface RelayContractActionInput {
-  /** Return after a headless OpenRouter turn starts. Progress and completion arrive as panel events. */
+  /** Return when the background turn starts. Progress and completion arrive as panel events. */
   background?: boolean
   relayId?: string
   workspaceId?: string
@@ -71,6 +97,11 @@ export interface RelayContractActionInput {
 
 export interface RelayRunPlanningInput extends RelayContractActionInput {
   feedback?: string
+}
+
+export interface RelayApprovePlanInput extends RelayContractActionInput {
+  proposalToken?: string
+  proposedFields?: ProposedField[]
 }
 
 export interface RelayCreateContractInput {
@@ -144,6 +175,10 @@ declare module 'orca' {
       input: RelayContractActionInput | undefined
       output: RelayCommandResult
     }
+    'relay.approveVerification': {
+      input: RelayApproveVerificationInput
+      output: RelayCommandResult
+    }
     'relay.runImplement': {
       input: RelayContractActionInput | undefined
       output: RelayCommandResult
@@ -153,7 +188,7 @@ declare module 'orca' {
       output: RelayCommandResult
     }
     'relay.approvePlan': {
-      input: RelayContractActionInput
+      input: RelayApprovePlanInput
       output: RelayCommandResult
     }
     'relay.runReview': {
@@ -177,7 +212,7 @@ declare module 'orca' {
       output: RelayCommandResult
     }
     'relay.cancelAction': {
-      input: Record<string, never> | undefined
+      input: (Pick<RelayContractActionInput, 'workspaceId' | 'relayId' | 'relativePath'> & { terminalId?: string }) | undefined
       output: { ok: boolean; message: string }
     }
     'relay.focusSession': {

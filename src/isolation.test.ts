@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { workspaceFile } from './workspace-files'
 import { runIsolatedTests, sandboxInvocation } from './test-sandbox'
+import { localVerificationInvocation, runLocalVerification } from './test-host'
 
 test('file broker preserves ordinary contracts and refuses linked files and directories', () => {
   const fixture = mkdtempSync(path.join(os.tmpdir(), 'relay-file-test-'))
@@ -48,7 +49,41 @@ test('verification requires local policy and constructs a restricted offline con
     assert.ok(args.some(arg => arg.endsWith('target=/workspace,readonly,bind-recursive=disabled')))
     assert.deepEqual(args.slice(-3), ['npm', policy.image, 'test'])
     assert.deepEqual(args.filter((_, index) => args[index - 1] === '--env'), ['HOME=/tmp'])
+    mkdirSync(path.join(root, '.git'))
+    const evidencePaths = ['--', '.', ':(exclude,glob)**/.env']
+    const batchArgs = sandboxInvocation(root, 'npm test', policy, 'fixture', { evidencePaths }).args
+    assert.equal(batchArgs[batchArgs.indexOf('--entrypoint') + 1], '/bin/sh')
+    assert.deepEqual(batchArgs.slice(-evidencePaths.length), evidencePaths)
+    const evidenceScript = batchArgs[batchArgs.indexOf('-c') + 1]!
+    assert.match(evidenceScript, /evidence status [^\n]+ "\$@"/)
+    assert.ok(evidenceScript.includes('diff_evidence --cached "$@"'))
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('local verification checks the approved command and resolves the host runner without a shell', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'relay-host-test-'))
+  const previousPath = process.env.PATH
+  const policy = { docker: '', image: '', command: 'node fixture.cjs', mode: 'local' as const }
+  try {
+    const fakeNode = path.join(root, process.platform === 'win32' ? 'node.exe' : 'node')
+    writeFileSync(fakeNode, 'untrusted workspace executable')
+    process.env.PATH = [root, path.dirname(process.execPath), previousPath].filter(Boolean).join(path.delimiter)
+    assert.throws(() => localVerificationInvocation(root, policy.command, { ...policy, mode: 'docker' }), /Approve local verification/)
+    assert.throws(() => localVerificationInvocation(root, 'node other.cjs', policy), /Approve the contract test command/)
+    assert.throws(() => localVerificationInvocation(root, 'node fixture.cjs && echo unexpected', policy), /disallowed shell/)
+    const invocation = localVerificationInvocation(root, policy.command, policy)
+    assert.notEqual(invocation.command, fakeNode)
+    assert.deepEqual(invocation.args, ['fixture.cjs'])
+    assert.equal(invocation.env.PATH?.split(path.delimiter).includes(root), false)
+    writeFileSync(path.join(root, 'fixture.cjs'), 'console.log("local verification fixture"); process.exitCode = 7')
+    const result = await runLocalVerification(root, policy.command, policy)
+    assert.equal(result.exitCode, 7)
+    assert.equal(result.stdout.trim(), 'local verification fixture')
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH
+    else process.env.PATH = previousPath
     rmSync(root, { recursive: true, force: true })
   }
 })

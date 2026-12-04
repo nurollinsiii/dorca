@@ -1,6 +1,6 @@
 import type { EditorSession } from 'orca/frame'
 import type { HarnessInfo, ModelOption } from '../harnesses'
-import type { RelayCommandResult, RelayPluginState } from '../protocol'
+import type { ContractOperation, RelayCommandResult, RelayPluginState } from '../protocol'
 import {
   DEFAULT_PLANNING,
   PLANNING_HARNESSES,
@@ -14,9 +14,11 @@ import {
   type PlanningAgent,
   type PlanningAgentConfig,
   type PlanningProgress,
-  type PlanningSlot
+  type PlanningSlot,
+  type ProposedField
 } from '../planning'
 import {
+  applyPlanningProposal,
   buildSuggestedCommitMessage,
   DEFAULT_GOAL_PLACEHOLDER,
   initializeRelayFromMarkdown,
@@ -27,26 +29,29 @@ import {
   serializeRelayMarkdown,
   validateContractForImplement,
   type HarnessRoleConfig,
-  type RelayContract,
-  type RelayPhase
+  type RelayContract
 } from '../relay-format'
 import {
   extractModelEffortSuffix,
+  parseTestCommandSpec,
   reconcileModelAndEffort,
   type EffortLevel,
   type ExecutionMode,
   type HarnessId,
   type MaxFixRounds
 } from '../security'
+import {
+  findEditorContractTarget, getWorkflowView, matchesEditorContractTarget, WORKFLOW_STEPS,
+  type EditorContractTarget, type WorkflowAction, type WorkflowView
+} from './workflow'
 
-const PHASES: { id: RelayPhase; label: string }[] = [
-  { id: 'plan', label: '1. Plan' },
-  { id: 'implement', label: '2. Implement' },
-  { id: 'review', label: '3. Review' },
-  { id: 'fix', label: '4. Fix' },
-  { id: 'gate', label: '5. Gate' },
-  { id: 'accepted', label: 'Accepted' }
-]
+const ACTION_OPERATIONS: Record<string, ContractOperation['kind'] | undefined> = {
+  'relay.runPlanning': 'plan',
+  'relay.runImplement': 'implement',
+  'relay.runReview': 'review',
+  'relay.convertCounterexampleAndFix': 'fix',
+  'relay.runTests': 'verify'
+}
 
 interface EditorViewState {
   rawText: string
@@ -56,6 +61,7 @@ interface EditorViewState {
   statusMessage: string | null
   errorMessage: string | null
   runningAction: boolean
+  startingOperation: ContractOperation['kind'] | undefined
   pasteVerdictOpen: boolean
   pasteVerdictText: string
 }
@@ -68,13 +74,14 @@ const state: EditorViewState = {
   statusMessage: null,
   errorMessage: null,
   runningAction: false,
+  startingOperation: undefined,
   pasteVerdictOpen: false,
   pasteVerdictText: ''
 }
 
-let backgroundRelayId: string | null = null
+let editorTarget: EditorContractTarget | null = null
+let backgroundAction: EditorContractTarget | null = null
 let planningFeedback = ''
-let newTemplateDraft = false
 let docSession: EditorSession<string> | null = null
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -134,9 +141,12 @@ async function callWorker<T>(name: string, input?: unknown): Promise<T> {
 
 async function refreshPluginState(): Promise<void> {
   try {
-    state.pluginState = await callWorker<RelayPluginState>(
-      'relay.getState', state.contract ? { selectRelayId: state.contract.id } : undefined
-    )
+    const input = editorTarget ? { selectRelativePath: editorTarget.relativePath }
+      : state.contract ? { selectRelayId: state.contract.id } : undefined
+    state.pluginState = await callWorker<RelayPluginState>('relay.getState', input)
+    if (!editorTarget && state.contract) {
+      editorTarget = findEditorContractTarget(state.contract, state.pluginState)
+    }
   } catch {
     // Worker may still be starting or unavailable in offline tests
   }
@@ -147,6 +157,7 @@ async function runWorkerAction(
   method:
     | 'relay.createContract'
     | 'relay.runTests'
+    | 'relay.approveVerification'
     | 'relay.runImplement'
     | 'relay.runPlanning'
     | 'relay.approvePlan'
@@ -158,40 +169,40 @@ async function runWorkerAction(
 ): Promise<void> {
   if (!state.contract || state.runningAction) return
   state.runningAction = true
+  state.startingOperation = ACTION_OPERATIONS[method]
+    ?? (extraPayload.decision === 'replanWithFindings' ? 'replan' : undefined)
   state.errorMessage = null
   state.statusMessage = null
   render()
 
   try {
-    if (method !== 'relay.createContract' && docSession && !docSession.readOnly) {
-      await docSession.flush()
+    if (method !== 'relay.createContract') {
+      if (docSession && !docSession.readOnly) await docSession.flush()
+      if (!editorTarget) await refreshPluginState()
+      if (!editorTarget || editorTarget.relayId !== state.contract?.id ||
+          editorTarget.workspaceId !== state.pluginState?.workspaceId) {
+        throw new Error('Save the contract and focus its Orca workspace, then check the saved file.')
+      }
     }
+    const contract = state.contract
+    if (!contract) return
     const background = method === 'relay.runPlanning' || (method === 'relay.runReview'
-      ? state.contract.reviewer.harness === 'openrouter'
+      ? contract.reviewMode === 'headless' || contract.reviewer.harness === 'openrouter'
       : (method === 'relay.runImplement' || method === 'relay.convertCounterexampleAndFix') &&
-        state.contract.implementer.harness === 'openrouter')
-    const relativePath = state.pluginState?.activeContract?.id === state.contract.id
-      ? state.pluginState.activeRelativePath : null
+        (contract.implementMode === 'headless' || contract.implementer.harness === 'openrouter'))
     const res = await callWorker<RelayCommandResult>(method, method === 'relay.createContract' ? {} : {
-      relayId: state.contract.id,
-      ...(relativePath ? { relativePath } : {}),
-      contract: state.contract,
+      ...editorTarget,
+      contract,
       background,
       rawMarkdown: state.rawText,
       ...extraPayload
     })
 
     state.pluginState = res.state
-    backgroundRelayId = res.ok && background && res.state.busy ? state.contract.id : null
-    if (method !== 'relay.createContract' && res.updatedMarkdown && docSession && !docSession.readOnly &&
-        res.updatedMarkdown !== state.rawText) {
-      applyRawDocument(res.updatedMarkdown)
-      docSession.change(res.updatedMarkdown)
-    }
+    backgroundAction = res.ok && background && res.state.busy ? editorTarget : null
     if (res.ok) {
       state.statusMessage = res.message
       if (method === 'relay.runPlanning') {
-        newTemplateDraft = false
         planningFeedback = ''
       }
     } else {
@@ -201,6 +212,7 @@ async function runWorkerAction(
     state.errorMessage = err instanceof Error ? err.message : String(err)
   } finally {
     state.runningAction = false
+    state.startingOperation = undefined
     render()
   }
 }
@@ -412,11 +424,23 @@ async function savePlanningDefaults(): Promise<void> {
   try {
     await window.orca.storage.set(PLANNING_DEFAULTS_KEY, planningConfigFields(state.contract.planning))
     state.errorMessage = null
-    state.statusMessage = 'Saved these planning agents for new contracts.'
+    state.statusMessage = 'Saved these planning options for new contracts.'
   } catch (err) {
     state.errorMessage = err instanceof Error ? err.message : String(err)
   }
   render()
+}
+
+function planningFeedbackControls(label: string, placeholder: string, disabled: boolean): HTMLElement[] {
+  const feedback = el('textarea', { id: 'relay-planning-feedback', class: 'relay-textarea', 'aria-label': 'Planning feedback', placeholder, disabled })
+  feedback.value = planningFeedback
+  const submit = el('button', { class: 'relay-btn', disabled: disabled || !planningFeedback.trim() }, label)
+  feedback.oninput = () => {
+    planningFeedback = feedback.value
+    submit.disabled = disabled || !planningFeedback.trim()
+  }
+  submit.onclick = () => void runWorkerAction('relay.runPlanning', { feedback: planningFeedback.trim() })
+  return [feedback, el('div', { class: 'relay-actions' }, submit)]
 }
 
 function buildPlanningCard(
@@ -425,7 +449,7 @@ function buildPlanningCard(
   disabled: boolean,
   canDisable: boolean
 ): HTMLElement {
-  const card = el('section', { class: 'relay-card', 'aria-label': 'Sequential Planning' },
+  const card = el('section', { id: 'relay-planning', tabindex: '-1', class: 'relay-card', 'aria-label': 'Sequential Planning' },
     el('strong', {}, 'Sequential Planning'))
   if (!contract.planning) {
     const enable = el('button', { class: 'relay-btn', disabled }, 'Set up Sequential Planning')
@@ -439,6 +463,7 @@ function buildPlanningCard(
   const status = progress?.status
   const complete = status === 'ready' || status === 'approved'
   const turns = getPlanningSteps(contract.planning).length
+  const adaptive = contract.planning.depth !== 'deep' && turns === 4
   const latest = progress?.contributions.at(-1)
   const findings = readReplanFindings(contract)
   if (contract.phase === 'plan' && findings) {
@@ -457,8 +482,9 @@ function buildPlanningCard(
       ? `Running turn ${turn} of ${progress!.totalTurns} · ${planningAgentLabel(agent)}`
       : status === 'paused' && agent
         ? `Paused at turn ${turn} of ${progress!.totalTurns} · ${planningAgentLabel(agent)}`
+        : status === 'clarification' ? 'Planning paused for your answers.'
         : turns === 1 ? '1 read-only turn. The drafter prepares a plan for approval.'
-          : `${turns} read-only turns. Each agent sees the earlier findings.`
+          : `${adaptive ? '3–4' : turns} read-only turns. Each agent sees the earlier findings.`
     card.append(el('div', { role: 'status' }, description))
     if (progress?.error) card.append(el('div', { class: 'relay-banner error' }, progress.error))
   }
@@ -469,41 +495,80 @@ function buildPlanningCard(
         ...PLANNING_SLOTS.map((slot) => buildPlanningAgentForm(slot, contract.planning![slot], disabled))))
     const saveDefaults = el('button', { class: 'relay-btn small', disabled }, 'Save Planning Defaults')
     saveDefaults.onclick = () => void savePlanningDefaults()
-    settings.append(el('div', { class: 'relay-actions relay-planning-defaults' }, saveDefaults))
+    const depth = el('input', { type: 'checkbox', checked: contract.planning.depth === 'deep', disabled })
+    depth.onchange = () => commitContractEdit((current) => {
+      const planning = { ...current.planning! }
+      if (depth.checked) planning.depth = 'deep'
+      else delete planning.depth
+      return { ...current, planning }
+    })
+    settings.append(el('div', { class: 'relay-actions relay-planning-defaults' },
+      el('label', { class: 'relay-planning-agent-title' }, depth, 'Deep planning with all three agents'),
+      saveDefaults))
     card.append(settings)
   }
 
   if (status === 'ready') {
     const approve = el('button', { class: 'relay-btn primary', disabled }, 'Approve Plan')
-    approve.onclick = () => void runWorkerAction('relay.approvePlan')
-    const feedback = el('textarea', { class: 'relay-textarea', 'aria-label': 'Refinement feedback',
-      placeholder: 'What should the agents revise or verify?', disabled })
-    feedback.value = planningFeedback
-    const refine = el('button', { class: 'relay-btn', disabled: disabled || !planningFeedback.trim() }, 'Refine Plan')
-    feedback.oninput = () => {
-      planningFeedback = feedback.value
-      refine.disabled = disabled || !planningFeedback.trim()
+    const proposal = latest?.proposal
+    const proposedFields = new Set<ProposedField>()
+    const approvalHint = el('div', { class: 'relay-meta' })
+    if (proposal) {
+      const updateApproval = () => {
+        const validation = validateContractForImplement(applyPlanningProposal(contract, proposal, [...proposedFields]))
+        approve.disabled = disabled || proposal.openQuestions.length > 0 || !validation.ok
+        approvalHint.textContent = proposal.openQuestions.length
+          ? 'Answer these questions in the feedback box and refine the plan to continue.'
+          : validation.errors.join(' ')
+      }
+      const addField = (field: ProposedField, label: string, items: string[]) => {
+        if (!items.length) return
+        const checkbox = el('input', { type: 'checkbox', disabled })
+        checkbox.onchange = () => {
+          if (checkbox.checked) proposedFields.add(field)
+          else proposedFields.delete(field)
+          updateApproval()
+        }
+        card.append(el('div', {},
+          el('label', { class: 'relay-planning-agent-title' }, checkbox, label),
+          el('ul', { class: 'relay-log' }, ...items.map((item) => el('li', {}, item)))))
+      }
+      addField('scope', 'Replace Scope with the suggested paths', proposal.scope)
+      addField('edgeCases', 'Add the suggested Edge Cases', proposal.edgeCases)
+      if (parseTestCommandSpec(proposal.testCommand).ok) {
+        addField('testCommand', 'Use the suggested contract verification command', [proposal.testCommand])
+        card.append(el('div', { class: 'relay-meta' }, 'Verification still requires workspace approval.'))
+      } else if (proposal.testCommand) {
+        card.append(el('div', { class: 'relay-banner warning' }, 'The suggested verification command is unsupported. Keep the current command or refine the plan.'))
+      }
+      if (proposal.openQuestions.length) {
+        card.append(el('div', { class: 'relay-banner warning' },
+          el('strong', {}, 'Questions before approval'),
+          el('ul', { class: 'relay-log' }, ...proposal.openQuestions.map((question) => el('li', {}, question)))))
+      }
+      updateApproval()
+      card.append(approvalHint)
     }
-    refine.onclick = () => void runWorkerAction('relay.runPlanning', { feedback: planningFeedback.trim() })
-    card.append(el('div', { class: 'relay-actions' }, approve), feedback, el('div', { class: 'relay-actions' }, refine))
+    approve.onclick = () => void runWorkerAction('relay.approvePlan', {
+      ...(progress?.proposalToken ? { proposalToken: progress.proposalToken } : {}),
+      proposedFields: [...proposedFields]
+    })
+    card.append(el('div', { class: 'relay-actions' }, approve),
+      ...planningFeedbackControls('Refine Plan', 'What should the agents revise or verify?', disabled))
+  } else if (status === 'clarification') {
+    const questions = progress?.clarificationQuestions ?? []
+    card.append(el('div', { class: 'relay-banner warning' },
+      el('strong', {}, 'Questions about the brief'),
+      el('ul', { class: 'relay-log' }, ...questions.map((question) => el('li', {}, question)))),
+    ...planningFeedbackControls('Continue Planning', 'Answer the draft questions to continue.', disabled))
   } else if (!complete && status !== 'running') {
-    const goal = contract.goal.trim()
-    const run = el('button', {
-      class: 'relay-btn primary', disabled: disabled || !goal || goal === DEFAULT_GOAL_PLACEHOLDER
-    }, status === 'paused' ? 'Resume Planning' : 'Run Planning')
-    run.onclick = () => void runWorkerAction('relay.runPlanning')
     const disable = el('button', { class: 'relay-btn', disabled }, 'Turn Off Planning')
     disable.onclick = () => commitContractEdit((current) => {
       delete current.planning
       delete current.approvedPlan
       return current
     })
-    card.append(el('div', { class: 'relay-actions' }, run, canDisable ? disable : null))
-    if (!goal || goal === DEFAULT_GOAL_PLACEHOLDER) {
-      card.append(el('div', { class: 'relay-meta' }, 'Describe your goal to start planning.'))
-    } else if (!validateContractForImplement(contract).ok) {
-      card.append(el('div', { class: 'relay-meta' }, 'Add an edge case now so the agents can plan how to verify it.'))
-    }
+    if (canDisable) card.append(el('div', { class: 'relay-actions' }, disable))
   }
 
   if (progress?.contributions.length) {
@@ -654,7 +719,58 @@ function renderNonRelayGuard(root: HTMLElement): void {
   )
 }
 
-function render(): void {
+function revealWorkflowField(id: string): void {
+  const field = document.getElementById(id)
+  if (field) {
+    const headerHeight = document.querySelector<HTMLElement>('.relay-workflow')?.offsetHeight ?? 0
+    field.style.scrollMarginTop = `${headerHeight + 16}px`
+  }
+  field?.focus({ preventScroll: true })
+  field?.scrollIntoView({ block: 'start' })
+}
+
+function workflowButton(label: string, action: () => void, style = '', disabled = false): HTMLButtonElement {
+  const button = el('button', { type: 'button', class: `relay-btn ${style}`, disabled }, label)
+  button.onclick = action
+  return button
+}
+
+function buildWorkflowStatus(
+  contract: RelayContract,
+  view: WorkflowView,
+  handlers: Record<WorkflowAction, () => void>,
+  stop: HTMLButtonElement | null,
+  busy: boolean
+): HTMLElement {
+  const current = WORKFLOW_STEPS.findIndex(([key]) => key === view.step)
+  const complete = view.tone === 'complete'
+  const steps = WORKFLOW_STEPS.map(([key, label], index) => {
+    const active = !complete && index === current
+    const skipped = !active && (!contract.planning && (key === 'plan' || key === 'approve') ||
+      key === 'fix' && (complete || current > index) && contract.fixRound === 0)
+    const done = !skipped && (complete || index < current)
+    const status = active ? 'current' : done ? 'complete' : skipped ? 'skipped' : 'upcoming'
+    return el('li', { class: `relay-milestone ${status}`, 'aria-current': active ? 'step' : undefined,
+      'aria-label': `${label}, ${status}` },
+    el('span', { class: 'relay-milestone-mark', 'aria-hidden': 'true' }, done ? '✓' : skipped ? '–' : String(index + 1)),
+    el('span', {}, label))
+  })
+  const statusLabel = { working: 'Working', attention: 'Your turn', stopped: 'Attention needed', complete: 'Complete' }[view.tone]
+  const primary = view.action
+    ? workflowButton(view.action[1], handlers[view.action[0]], 'next', busy && view.action[0] !== 'openSession')
+    : null
+  return el('div', { id: 'relay-workflow-status', class: `relay-workflow-status ${view.tone}` },
+    el('ol', { class: 'relay-milestones', 'aria-label': 'Contract stages' }, ...steps),
+    el('div', { class: 'relay-next-step' },
+      el('div', { class: 'relay-next-message', role: 'status', 'aria-live': 'polite' },
+        el('div', { class: 'relay-next-heading' },
+          el('span', { class: 'relay-signal' }, el('span', { class: 'relay-signal-dot', 'aria-hidden': 'true' }), statusLabel),
+          el('strong', {}, view.title)),
+        view.detail ? el('div', { class: 'relay-next-detail' }, view.detail) : null),
+      primary || stop ? el('div', { class: 'relay-actions' }, primary, stop) : null))
+}
+
+function render(workflowOnly = false): void {
   const root = document.getElementById('app')
   if (!root) return
 
@@ -665,7 +781,9 @@ function render(): void {
 
   const contract = state.contract
   const readOnly = docSession?.readOnly ?? false
-  const workerForContract = state.pluginState?.activeContract?.id === contract.id ? state.pluginState : null
+  const boundToContract = editorTarget?.relayId === contract.id
+  const workerForContract = boundToContract && matchesEditorContractTarget(editorTarget, state.pluginState)
+    ? state.pluginState : null
   const candidateProgress = workerForContract?.planningProgress
   const progress = candidateProgress?.brief === planningBrief(parseRelayMarkdown(state.rawText).contract ?? contract)
     ? candidateProgress : undefined
@@ -676,15 +794,77 @@ function render(): void {
   const validation = validateContractForImplement(contract)
   const canFixMore = contract.fixRound < contract.maxFixRounds
   const hasCounterexample = contract.review.verdict === 'FAIL' && Boolean(contract.review.counterexample)
-  const workerError = !state.runningAction && state.pluginState?.activeContract?.id === contract.id
-    ? state.pluginState.lastError
-    : null
+  const workerError = !state.runningAction ? workerForContract?.lastError : null
   const actionError = state.errorMessage ?? workerError
+  const workerSession = workerForContract?.activeSession
+  const sessionInProgress = workerSession?.mode === 'interactive' && Boolean(workerSession.terminalId) &&
+    (workerSession.state === 'working' || workerSession.state === 'waiting' || workerSession.state === 'blocked')
+  const busyElsewhere = Boolean(state.pluginState?.busy && (!workerForContract || state.pluginState.backgroundTurnElsewhere))
+  const isBusy = state.runningAction || Boolean(state.pluginState?.busy) || sessionInProgress
+  const verification = parseTestCommandSpec(contract.testCommand)
+  const verificationReady = workerForContract?.verificationApproval
+    ? verification.ok && verification.spec.display === workerForContract.verificationApproval.command
+    : undefined
+  const workerOperation = workerForContract?.operation
+  const operation: ContractOperation | undefined = state.startingOperation && workerOperation?.state !== 'running'
+    ? { kind: state.startingOperation, state: 'running' } : workerOperation
+  const view = getWorkflowView(contract, {
+    planning: progress, requiresPlanning: planningRequired, operation, session: workerSession,
+    busyElsewhere, readOnly, verificationReady, error: actionError,
+    needsSavedTarget: !boundToContract || editorTarget?.workspaceId !== state.pluginState?.workspaceId
+  })
+  const replanWithFindings = canReplanWithFindings(contract)
+  const handlers: Record<WorkflowAction, () => void> = {
+    goal: () => revealWorkflowField('relay-goal'),
+    edgeCases: () => {
+      if (!contract.edgeCases.length) document.getElementById('relay-add-edge-case')?.click()
+      revealWorkflowField('relay-edge-case-0')
+    },
+    plan: () => revealWorkflowField(progress?.status === 'clarification' ? 'relay-planning-feedback' : 'relay-planning'),
+    verification: () => revealWorkflowField('relay-verification'),
+    runPlanning: () => void runWorkerAction('relay.runPlanning'),
+    runImplement: () => void runWorkerAction('relay.runImplement'),
+    runReview: () => void runWorkerAction('relay.runReview'),
+    fix: () => void runWorkerAction('relay.convertCounterexampleAndFix'),
+    replan: () => void runWorkerAction('relay.gateDecision', { decision: replanWithFindings ? 'replanWithFindings' : 'replan' }),
+    accept: () => void runWorkerAction('relay.gateDecision', { decision: 'accept' }),
+    openSession: () => void runWorkerAction('relay.gateDecision', { decision: 'resumeSession' }),
+    capture: () => void runWorkerAction('relay.captureVerdict'),
+    refresh: () => void refreshPluginState()
+  }
+  const stopAgent = sessionInProgress && !state.pluginState?.busy && workerForContract?.canStopInteractive
+  const stopRun = Boolean(!busyElsewhere && workerForContract?.busy &&
+    (workerForContract.operation?.state === 'running' || progress?.status === 'running'))
+  const stop = !readOnly && (stopAgent || stopRun) ? workflowButton(stopAgent ? 'Stop agent' : 'Stop run', async () => {
+    if (stop) stop.disabled = true
+    try {
+      const result = await window.orca.plugin.request('relay.cancelAction', {
+        workspaceId: workerForContract?.workspaceId ?? undefined,
+        relativePath: workerForContract?.activeRelativePath ?? undefined,
+        relayId: contract.id,
+        ...(stopAgent && workerSession?.terminalId ? { terminalId: workerSession.terminalId } : {})
+      })
+      if (result.ok) return
+      state.errorMessage = result.message
+    } catch (err) {
+      state.errorMessage = err instanceof Error ? err.message : String(err)
+    }
+    render()
+  }, 'stop') : null
+  if (stopAgent && stop) stop.title = 'Stops the running agent and closes its Orca terminal'
+  const fallbackDetail = actionError ?? state.statusMessage ?? undefined
+  const status = buildWorkflowStatus(contract, view.detail || !fallbackDetail ? view : { ...view, detail: fallbackDetail },
+    handlers, stop, isBusy)
+  if (workflowOnly) {
+    document.getElementById('relay-workflow-status')?.replaceWith(status)
+    return
+  }
 
   // Title input
   const titleInput = el('input', {
     class: 'relay-title-input',
     type: 'text',
+    'aria-label': 'Contract title',
     value: contract.title,
     disabled: briefLocked
   })
@@ -695,6 +875,7 @@ function render(): void {
   // Max Fix Rounds selector
   const maxFixSelect = el('select', {
     class: 'relay-select',
+    'aria-label': 'Maximum fix rounds',
     style: 'width: auto;',
     disabled: readOnly
   })
@@ -724,98 +905,23 @@ function render(): void {
     'label',
     { class: 'relay-toggle', title: 'Automatically launch Review when Implement finishes' },
     autoReviewCheckbox,
-    'Auto-Review on Done'
+    'Auto-Review after Implement or Fix'
   )
-
-  const isBusy = state.runningAction || Boolean(state.pluginState?.busy)
-
-  // Top action buttons
-  const runImplBtn = el(
-    'button',
-    {
-      class: 'relay-btn primary',
-      disabled: readOnly || isBusy || !validation.ok || (planningRequired && !planningApproved)
-    },
-    isBusy ? 'Running...' : 'Run Implement'
-  )
-  runImplBtn.onclick = () => void runWorkerAction('relay.runImplement')
-
-  const runReviewBtn = el(
-    'button',
-    {
-      class: 'relay-btn',
-      disabled: readOnly || isBusy
-    },
-    'Run Read-Only Review'
-  )
-  runReviewBtn.onclick = () => void runWorkerAction('relay.runReview')
-
-  const fixBtn = el(
-    'button',
-    {
-      class: 'relay-btn primary',
-      disabled: readOnly || isBusy || !hasCounterexample || !canFixMore
-    },
-    `Convert Counterexample & Fix (${contract.fixRound}/${contract.maxFixRounds})`
-  )
-  fixBtn.onclick = () => void runWorkerAction('relay.convertCounterexampleAndFix')
-
-  const acceptBtn = el(
-    'button',
-    { class: 'relay-btn', disabled: readOnly || isBusy },
-    'Accept'
-  )
-  acceptBtn.onclick = () => void runWorkerAction('relay.gateDecision', { decision: 'accept' })
-
-  const replanWithFindings = canReplanWithFindings(contract)
-  const replanBtn = el(
-    'button',
-    { class: 'relay-btn', disabled: readOnly || isBusy ||
-        (replanWithFindings && workerForContract?.activeSession?.state === 'working') },
-    replanWithFindings ? 'Replan with Findings' : 'Replan'
-  )
-  replanBtn.onclick = () => void runWorkerAction('relay.gateDecision', {
-    decision: replanWithFindings ? 'replanWithFindings' : 'replan'
-  })
-
-  const resumeBtn = el(
-    'button',
-    { class: 'relay-btn', disabled: isBusy },
-    'Resume Session'
-  )
-  resumeBtn.onclick = () => void runWorkerAction('relay.gateDecision', { decision: 'resumeSession' })
-
-  const cancelBtn = isBusy
-    ? el(
-        'button',
-        { class: 'relay-btn danger' },
-        'Cancel'
-      )
-    : null
-  if (cancelBtn) {
-    cancelBtn.onclick = () => void window.orca?.plugin?.request('relay.cancelAction', {})
-  }
-
-  // Stepper
-  const phaseIdx = PHASES.findIndex((p) => p.id === contract.phase)
-  const stepper = el('div', { class: 'relay-stepper' })
-  PHASES.forEach((p, idx) => {
-    const cls =
-      idx === phaseIdx ? 'relay-step active' : idx < phaseIdx ? 'relay-step done' : 'relay-step'
-    const label = p.id === 'fix' ? `4. Fix (${contract.fixRound}/${contract.maxFixRounds})`
-      : p.id === 'plan' && contract.planning ? '1. Sequential Planning' : p.label
-    stepper.append(el('span', { class: cls }, label))
-  })
 
   // Goal
   const goalTextarea = el('textarea', {
+    id: 'relay-goal',
     class: 'relay-textarea',
     placeholder: DEFAULT_GOAL_PLACEHOLDER,
     disabled: briefLocked
   })
   goalTextarea.value = contract.goal
+  goalTextarea.oninput = () => {
+    commitContractEdit((c) => ({ ...c, goal: goalTextarea.value }), false)
+    render(true)
+  }
   goalTextarea.onchange = () => {
-    commitContractEdit((c) => ({ ...c, goal: goalTextarea.value }))
+    if (candidateProgress) render()
   }
 
   // Scope list
@@ -859,6 +965,7 @@ function render(): void {
       })
     }
     const inp = el('input', {
+      id: `relay-edge-case-${idx}`,
       class: 'relay-input',
       type: 'text',
       value: edge.text,
@@ -880,7 +987,7 @@ function render(): void {
     }
     edgeList.append(el('div', { class: 'relay-list-row' }, cb, inp, delBtn))
   })
-  const addEdgeBtn = el('button', { class: 'relay-btn small', disabled: briefLocked }, '+ Add Edge Case')
+  const addEdgeBtn = el('button', { id: 'relay-add-edge-case', class: 'relay-btn small', disabled: briefLocked }, '+ Add Edge Case')
   addEdgeBtn.onclick = () => {
     commitContractEdit((c) => ({
       ...c,
@@ -966,8 +1073,7 @@ function render(): void {
       )
     : null
 
-  const matchesActivePluginContract = state.pluginState?.activeContract?.id === contract.id
-  const scopeDrift = matchesActivePluginContract ? state.pluginState?.scopeDrift ?? [] : []
+  const scopeDrift = workerForContract?.scopeDrift ?? []
   const scopeDriftNode =
     scopeDrift.length > 0
       ? el(
@@ -980,7 +1086,7 @@ function render(): void {
 
   const commitHandoffMsg =
     contract.phase === 'accepted'
-      ? (matchesActivePluginContract && state.pluginState?.suggestedCommitMessage) ||
+      ? workerForContract?.suggestedCommitMessage ||
         buildSuggestedCommitMessage(contract)
       : null
   const commitHandoffNode = commitHandoffMsg
@@ -1034,44 +1140,44 @@ function render(): void {
     title: 'Open a blank contract using your saved defaults'
   }, 'Start Fresh')
   startFresh.onclick = () => void runWorkerAction('relay.createContract')
+  const next = view.action?.[0]
+  const canImplement = !readOnly && !isBusy && validation.ok && (!planningRequired || planningApproved)
+  const canReview = !readOnly && !isBusy && (contract.phase !== 'plan' || !planningRequired)
+  const canAccept = !readOnly && !isBusy &&
+    (contract.phase === 'gate' || (!planningRequired && contract.phase !== 'plan' && contract.phase !== 'accepted'))
+  const dockerApproval = verificationReady === false && verification.ok && workerForContract?.workspacePath &&
+    workerForContract.activeRelativePath
+    ? workflowButton('Approve in Docker', () => void runWorkerAction('relay.approveVerification', {
+        workspacePath: workerForContract.workspacePath,
+        command: verification.spec.display,
+        mode: 'docker'
+      }), '', readOnly || isBusy)
+    : null
   // Assemble document view
   const children: HTMLElement[] = [
     el(
-      'div',
-      { class: 'relay-card' },
+      'section',
+      { class: 'relay-card relay-workflow', 'aria-label': 'Contract progress' },
       el(
         'div',
-        { class: 'relay-header' },
-        el('div', { style: 'flex: 1 1 320px;' }, titleInput),
-        el(
-          'div',
-          { class: 'relay-meta' },
-          el('span', { class: 'relay-badge accent' }, `id: ${contract.id}`),
-          maxFixSelect,
-          autoReviewToggle
-        )
-      ),
-      stepper,
-      el(
-        'div',
-        { class: 'relay-actions' },
-        planningPending ? null : runImplBtn,
-        contract.phase === 'plan' && planningRequired ? null : runReviewBtn,
-        contract.phase === 'plan' && planningRequired ? null : fixBtn,
-        contract.phase === 'plan' && planningRequired ? null : acceptBtn,
-        contract.phase === 'plan' && planningRequired ? null : replanBtn,
-        contract.phase === 'plan' && planningRequired ? null : resumeBtn,
-        cancelBtn,
+        { class: 'relay-header relay-workflow-title' },
+        titleInput,
         startFresh
       ),
-      newTemplateDraft && !state.pluginState?.contracts.some((entry) => entry.id === contract.id)
-        ? el('div', { class: 'relay-meta' }, 'Save this new contract in Orca before running an action.') : null,
-      !planningPending && !validation.ok ? el('div', { class: 'relay-banner warning' }, validation.errors.join(' ')) : null,
-      state.statusMessage ? el('div', { class: 'relay-banner' }, state.statusMessage) : null,
-      actionError && actionError !== progress?.error ? el('div', { class: 'relay-banner error' }, actionError) : null,
-      !actionError && hasCounterexample && !canFixMore
-        ? el('div', { class: 'relay-banner warning' }, `Fix limit reached (${contract.fixRound}/${contract.maxFixRounds}).`)
-        : null
+      status,
+      el('details', { class: 'relay-workflow-options' }, el('summary', {}, 'Workflow options'),
+        el('div', { class: 'relay-actions' }, maxFixSelect, autoReviewToggle,
+          canImplement && next !== 'runImplement' && contract.phase !== 'accepted'
+            ? workflowButton('Run Implement', handlers.runImplement) : null,
+          canReview && next !== 'runReview' && contract.phase !== 'accepted'
+            ? workflowButton('Run Read-Only Review', handlers.runReview) : null,
+          canReview && next !== 'fix' && hasCounterexample && canFixMore && contract.phase !== 'fix' && contract.phase !== 'accepted'
+            ? workflowButton('Convert Counterexample & Fix', handlers.fix) : null,
+          canAccept && next !== 'accept' ? workflowButton('Accept', handlers.accept) : null,
+          !readOnly && !isBusy && next !== 'replan' && contract.phase !== 'plan' && contract.phase !== 'accepted'
+            ? workflowButton(replanWithFindings ? 'Replan with Findings' : 'Replan', handlers.replan) : null,
+          !isBusy && next !== 'openSession' && workerForContract?.resumableSession
+            ? workflowButton('Resume Session', handlers.openSession) : null))
     ),
     contract.phase === 'plan' && !contract.planning && buildPlanningCard(contract, undefined, readOnly || isBusy, true),
     !planningPending && roleCards,
@@ -1095,7 +1201,7 @@ function render(): void {
     planningPending && roleCards,
     el(
       'div',
-      { class: 'relay-card' },
+      { class: 'relay-card', id: 'relay-verification', tabindex: '-1' },
       el(
         'div',
         { class: 'relay-header' },
@@ -1103,7 +1209,15 @@ function render(): void {
         runTestsBtn
       ),
       el('div', { class: 'relay-list-row' }, testCmdInput),
-      el('div', { class: 'relay-meta' }, `Last run: ${contract.lastTestStatus}`)
+      el('div', { class: 'relay-meta' }, `Last run: ${contract.lastTestStatus}`),
+      verificationReady === false
+        ? el('div', { class: 'relay-banner warning' }, 'Approve the saved command to run verification. For local execution or Docker settings, use the Dorca sidebar.',
+            dockerApproval ? el('div', { class: 'relay-actions' }, dockerApproval) : null)
+        : null,
+      workerForContract?.lastTestRun?.outputExcerpt
+        ? el('details', { open: !workerForContract.lastTestRun.passed }, el('summary', {}, 'Test output'),
+          el('pre', { class: 'relay-plan-text' }, workerForContract.lastTestRun.outputExcerpt))
+        : null
     ),
     reviewCard,
     el(
@@ -1137,7 +1251,6 @@ export async function startEditor(): Promise<void> {
       const draft = await callWorker<{ markdown: string }>('relay.newContractDraft')
       if (docSession.value === initialText) {
         docSession.change(draft.markdown)
-        newTemplateDraft = true
       }
     } catch (err) {
       state.errorMessage = err instanceof Error ? err.message : String(err)
@@ -1164,32 +1277,13 @@ export async function startEditor(): Promise<void> {
 
   window.orca.plugin.on('relay.stateChanged', (nextState) => {
     state.pluginState = nextState
-    if (backgroundRelayId && backgroundRelayId === state.contract?.id && !nextState.busy) {
+    if (backgroundAction && backgroundAction.relayId === state.contract?.id &&
+        matchesEditorContractTarget(backgroundAction, nextState) && !nextState.busy) {
       state.statusMessage = nextState.lastNotice
       state.errorMessage = nextState.lastError
-      backgroundRelayId = null
+      backgroundAction = null
     }
-    if (!isEditingActiveField()) {
-      render()
-    }
-  })
-
-  // The worker already saved `.relay.md` via `persistContractToDisk`; update our in-memory UI
-  // without calling `docSession.change()`, which would falsely mark the tab as dirty/unsaved.
-  // Orca's file watcher delivers the canonical disk buffer via `docSession.onReplace`.
-  window.orca.plugin.on('relay.contractUpdated', (payload) => {
-    if (
-      state.contract &&
-      payload.relayId === state.contract.id &&
-      docSession &&
-      !docSession.readOnly &&
-      payload.rawMarkdown !== state.rawText
-    ) {
-      applyRawDocument(payload.rawMarkdown)
-      if (!isEditingActiveField()) {
-        render()
-      }
-    }
+    render(isEditingActiveField())
   })
 
   await refreshPluginState()

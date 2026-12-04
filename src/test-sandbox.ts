@@ -14,17 +14,50 @@ export interface TestPolicy {
   image: string
   command: string
   gitCommonDir?: string
+  mode?: 'docker' | 'local'
 }
 
-export function sandboxInvocation(workspace: string, proposed: string, policy: TestPolicy, name: string, gitArgs?: readonly string[]): { docker: string; args: string[] } {
+type GitRequest = readonly string[] | { evidencePaths: readonly string[] }
+
+export const GIT_EVIDENCE_STATUS_FLAGS = ['--short', '--no-renames', '--untracked-files=all', '--ignore-submodules=all']
+export const GIT_EVIDENCE_DIFF_FLAGS = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=all']
+export const GIT_EVIDENCE_NOISE_PATHS = [
+  'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock', 'composer.lock',
+  'Cargo.lock', 'poetry.lock', 'uv.lock', 'dist/**'
+].map(name => ':(exclude)' + name)
+
+export function requireApprovedTestCommand(proposed: string, approvedCommand: string) {
   const parsed = parseTestCommandSpec(proposed)
-  const approved = parseTestCommandSpec(policy.command)
-  if (!parsed.ok || !approved.ok || parsed.spec.display !== approved.spec.display) {
-    throw new Error('The contract test command must match the command approved in Agent Relay settings.')
+  if (!parsed.ok) throw new Error(parsed.error)
+  const approved = parseTestCommandSpec(approvedCommand)
+  if (!approved.ok || parsed.spec.display !== approved.spec.display) {
+    throw new Error('Approve the contract test command in Dorca’s Verification & Review panel or plugin settings.')
   }
+  return parsed.spec
+}
+
+// All options are passed as arguments. The script is a fixed batch of read-only Git calls.
+const gitEvidenceScript = `set -eu
+evidence() {
+  git -c safe.directory=/workspace -c core.fsmonitor=false -c core.hooksPath=/dev/null --no-optional-locks "$@"
+}
+diff_evidence() {
+  evidence diff ${GIT_EVIDENCE_DIFF_FLAGS.join(' ')} "$@" ${GIT_EVIDENCE_NOISE_PATHS.map(spec => "'" + spec + "'").join(' ')}
+}
+evidence status ${GIT_EVIDENCE_STATUS_FLAGS.join(' ')} "$@"
+printf '\\0'
+diff_evidence --stat "$@"
+printf '\\0'
+diff_evidence "$@"
+printf '\\0'
+diff_evidence --cached "$@"
+`
+
+export function sandboxInvocation(workspace: string, proposed: string, policy: TestPolicy, name: string, gitArgs?: GitRequest): { docker: string; args: string[] } {
+  const parsed = requireApprovedTestCommand(proposed, policy.command)
   if (!/^sha256:[a-f0-9]{64}$/.test(policy.image) || !path.isAbsolute(policy.docker) ||
       (process.platform === 'win32' && path.extname(policy.docker).toLowerCase() !== '.exe')) {
-    throw new Error('Configure an absolute Docker CLI executable and a local sha256 image ID in Agent Relay settings.')
+    throw new Error('Configure an absolute Docker CLI executable and a local sha256 image ID in Dorca settings.')
   }
   const source = realpathSync.native(workspace)
   const cli = realpathSync.native(policy.docker)
@@ -36,7 +69,7 @@ export function sandboxInvocation(workspace: string, proposed: string, policy: T
   }
   if (/[",\r\n]/.test(source)) throw new Error('Workspace path cannot be represented safely as a Docker mount.')
   const extraMount: string[] = []
-  const gitOptions = ['-c', 'safe.directory=/workspace', '-c', 'core.fsmonitor=false', '--no-optional-locks']
+  const gitOptions = ['-c', 'safe.directory=/workspace', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--no-optional-locks']
   if (gitArgs && lstatSync(path.join(source, '.git')).isFile()) {
     const common = policy.gitCommonDir && realpathSync.native(policy.gitCommonDir)
     if (!common || !path.isAbsolute(policy.gitCommonDir!) || /[",\r\n]/.test(common)) {
@@ -55,9 +88,13 @@ export function sandboxInvocation(workspace: string, proposed: string, policy: T
     }
     extraMount.push('--mount', 'type=bind,source=' + common + ',target=/relay-git,readonly,bind-recursive=disabled')
     gitOptions.push('--git-dir=/relay-git/worktrees/' + id, '--work-tree=/workspace')
+    if ('evidencePaths' in gitArgs) {
+      extraMount.push('--env', 'GIT_DIR=/relay-git/worktrees/' + id, '--env', 'GIT_WORK_TREE=/workspace')
+    }
   }
-  const invocation = gitArgs ? ['git', policy.image, ...gitOptions, ...gitArgs]
-    : [parsed.spec.executable, policy.image, ...parsed.spec.args]
+  const invocation = !gitArgs ? [parsed.executable, policy.image, ...parsed.args]
+    : 'evidencePaths' in gitArgs ? ['/bin/sh', policy.image, '-c', gitEvidenceScript, 'dorca-git', ...gitArgs.evidencePaths]
+      : ['git', policy.image, ...gitOptions, ...gitArgs]
   const args = [
     'run', '--rm', '--pull=never', '--name', name, '--network=none', '--read-only',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=65534:65534',
@@ -73,7 +110,7 @@ export async function runIsolatedTests(workspace: string, proposed: string, poli
   return runIsolatedCommand(workspace, proposed, policy, signal)
 }
 
-export async function runIsolatedCommand(workspace: string, proposed: string, policy: TestPolicy, signal?: AbortSignal, gitArgs?: readonly string[]): Promise<ExecCommandOutput> {
+export async function runIsolatedCommand(workspace: string, proposed: string, policy: TestPolicy, signal?: AbortSignal, gitArgs?: GitRequest): Promise<ExecCommandOutput> {
   const name = 'agent-relay-' + randomUUID()
   const { docker, args } = sandboxInvocation(workspace, proposed, policy, name, gitArgs)
   const config = mkdtempSync(path.join(os.tmpdir(), 'relay-docker-'))

@@ -2,6 +2,9 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { assert, mockEditorHost, test } from 'orca/testing'
+import { findEditorContractTarget, getWorkflowView, matchesEditorContractTarget } from './editor/workflow'
+import type { RelayPluginState } from './protocol'
+import { DEFAULT_PLANNING } from './planning'
 import {
   buildCliEnv,
   buildHeadlessInvocation,
@@ -12,6 +15,7 @@ import {
   parseReviewVerdictOutput,
   resolveWindowsCmdShim
 } from './harnesses'
+
 import {
   buildSuggestedCommitMessage,
   convertCounterexampleToEdgeCase,
@@ -31,6 +35,63 @@ import {
   redactSecrets,
   validateRelativeWorkspacePath
 } from './security'
+
+test('an editor keeps its saved contract target across same-ID workspace changes', () => {
+  const contract = createDefaultRelayContract({ id: 'duplicate-id' })
+  const relativePath = 'task.relay.md'
+  const summary = { ...contract, relativePath }
+  const state: RelayPluginState = {
+    workspaceId: 'workspace-one', workspaceName: null, workspacePath: null, branch: null,
+    contracts: [summary], activeRelativePath: relativePath, activeContract: contract,
+    harnesses: [], modelsByHarness: {}, activeSession: null, lastTestRun: null,
+    lastGitDiffSummary: '', busy: false, lastNotice: null, lastError: null
+  }
+  const target = findEditorContractTarget(contract, state)
+  assert.deepEqual(target, { workspaceId: 'workspace-one', relativePath, relayId: contract.id })
+  assert.equal(matchesEditorContractTarget(target, state), true)
+  assert.equal(matchesEditorContractTarget(target, { ...state, workspaceId: 'workspace-two' }), false)
+  assert.equal(matchesEditorContractTarget(target, { ...state, activeRelativePath: 'other.relay.md' }), false)
+  assert.equal(findEditorContractTarget({ ...contract, goal: 'Other contract with the same ID' }, state), null)
+  assert.equal(findEditorContractTarget(contract, {
+    ...state, contracts: [summary, { ...summary, relativePath: 'other.relay.md' }]
+  }), null)
+})
+
+test('the progress bar advances through planning and review and only reports active work as green', () => {
+  const draft = createDefaultRelayContract({ goal: '', edgeCases: [], planning: DEFAULT_PLANNING })
+  const context = { requiresPlanning: true }
+  const proposal = { brief: 'fixture', status: 'ready' as const, totalTurns: 1, contributions: [] }
+  assert.deepEqual(getWorkflowView(draft, context).action, ['goal', 'Write goal'])
+  const brief = { ...draft, goal: 'Preserve escaped quotes.' }
+  assert.deepEqual(getWorkflowView(brief, context).action, ['runPlanning', 'Run Planning'])
+  assert.deepEqual(getWorkflowView(brief, { ...context, planning: { ...proposal, status: 'clarification' } }).action,
+    ['plan', 'Answer questions'])
+  assert.equal(getWorkflowView(brief, { ...context, planning: proposal }).step, 'approve')
+  assert.equal(getWorkflowView(brief, { ...context, planning: proposal,
+    operation: { kind: 'verify', state: 'failed' } }).title, 'Verification failed')
+  const planRun = getWorkflowView(brief, { ...context, operation: { kind: 'plan', state: 'running' } })
+  assert.equal(planRun.tone, 'working')
+  const stopped = getWorkflowView(brief, { ...context, operation: { kind: 'plan', state: 'stopped' },
+    planning: { ...proposal, status: 'paused' } })
+  assert.equal(stopped.tone, 'stopped')
+  assert.deepEqual(stopped.action, ['runPlanning', 'Resume Planning'])
+  assert.equal(getWorkflowView(brief, { ...context, busyElsewhere: true }).tone, 'attention')
+
+  const implementation = { ...brief, phase: 'implement' as const }
+  assert.deepEqual(getWorkflowView(implementation, { ...context, verificationReady: false }).action,
+    ['verification', 'Set up verification'])
+  assert.deepEqual(getWorkflowView(implementation, context).action, ['runReview', 'Run Read-Only Review'])
+  const failing = { ...brief, phase: 'review' as const, review: {
+    verdict: 'FAIL' as const, summary: 'Comma fails.', evidence: 'parser.test.ts',
+    counterexample: { input: ',', expected: 'Empty field', actual: 'Error', fileHint: 'parser.ts', convertedToTest: false }
+  } }
+  const failure = getWorkflowView(failing, context)
+  assert.equal(failure.tone, 'stopped')
+  assert.deepEqual(failure.action, ['fix', 'Convert Counterexample & Fix'])
+  assert.deepEqual(getWorkflowView({ ...failing, phase: 'fix' }, context).action, ['runReview', 'Run Read-Only Review'])
+  assert.deepEqual(getWorkflowView({ ...brief, phase: 'gate' }, context).action, ['accept', 'Accept'])
+  assert.equal(getWorkflowView({ ...brief, phase: 'accepted' }, context).tone, 'complete')
+})
 
 test('leaves plain .md files untouched unless explicitly initialized as a Relay Contract', () => {
   const readme = '# My Project\n\nJust a normal markdown document.\n'
@@ -401,7 +462,11 @@ test('parses review verdict JSON from headless wrappers and interactive markers,
 
   const reviewPrompt = buildTurnPromptFileContent({
     role: 'review',
-    contract: createDefaultRelayContract({ goal: 'Test', edgeCases: [{ text: 'Null', checked: false }] }),
+    contract: createDefaultRelayContract({
+      goal: 'Test',
+      edgeCases: [{ text: 'Null', checked: false }],
+      approvedPlan: { fingerprint: 'fixture', text: 'Reuse the parser guard in src/parser.ts.' }
+    }),
     contractRelativePath: 'task.relay.md',
     gitDiff: 'diff --git a/x.ts b/x.ts',
     testExitCode: 1,
@@ -410,6 +475,10 @@ test('parses review verdict JSON from headless wrappers and interactive markers,
   assert.match(reviewPrompt, /Read-Only Reviewer/)
   assert.match(reviewPrompt, /Exit code: 1/)
   assert.match(reviewPrompt, /diff --git a\/x\.ts b\/x\.ts/)
+  assert.match(reviewPrompt, /## Code review checks/)
+  assert.match(reviewPrompt, /existing users or callers depend on/)
+  assert.match(reviewPrompt, /unnecessary abstraction, duplication, or extra runtime work/)
+  assert.match(reviewPrompt, /Reuse the parser guard in src\/parser\.ts/)
 
   assert.equal(parseTestCommandSpec('npm test').ok, true)
   assert.equal(parseTestCommandSpec('pytest -q').ok, true)

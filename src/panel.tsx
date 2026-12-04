@@ -5,6 +5,7 @@ import {
   Callout,
   Card,
   Code,
+  Collapsible,
   EmptyState,
   Heading,
   Input,
@@ -83,6 +84,8 @@ const newTitleAtom = atom<string>('newTitle', '')
 const actionBusyAtom = atom<boolean>('actionBusy', false)
 const testCmdDraftAtom = atom<string>('testCmdDraft', '')
 const testCmdSyncedAtom = atom<boolean>('testCmdSynced', false)
+const verificationApprovalOpen = atom<boolean>('verificationApprovalOpen', false)
+const testOutputOpen = atom<boolean>('testOutputOpen', false)
 
 function applyPanelState(next: RelayPluginState): void {
   set(stateAtom, next)
@@ -243,6 +246,12 @@ export default function AgentRelayPanel() {
         </Callout>
       ) : null}
 
+      {state.backgroundTurnElsewhere ? (
+        <Callout tone="accent" title="Background turn in progress">
+          <Text size="sm">Open the contract that started the turn to see its progress or cancel it.</Text>
+        </Callout>
+      ) : null}
+
       <OpenRouterAccount busy={isBusy} />
 
       <Card
@@ -346,8 +355,9 @@ export default function AgentRelayPanel() {
                       ? `Running turn ${planning.contributions.length + 1} of ${planning.totalTurns} · ${planning.currentAgent.model || planning.currentAgent.harness}`
                       : planning?.status === 'ready' ? 'Read the proposed plan in the contract editor and approve it or request a refinement.'
                         : planning?.status === 'paused' ? 'Open the contract editor to see the paused turn and resume planning.'
-                          : planning?.status === 'approved' ? 'Plan approved. Run Implement when you’re ready.'
-                            : 'Open the contract editor to run and approve the plan.'}
+                          : planning?.status === 'clarification' ? 'Open the contract editor to answer the draft questions and continue planning.'
+                            : planning?.status === 'approved' ? 'Plan approved. Run Implement when you’re ready.'
+                              : 'Open the contract editor to run and approve the plan.'}
                   </Text>
                   <Button size="xs" variant="outline" onPress={() => {
                     if (state.activeRelativePath) void plugin.request('relay.openContract', { relativePath: state.activeRelativePath })
@@ -377,7 +387,8 @@ export default function AgentRelayPanel() {
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.runImplement', {
-                        background: contract.implementer.harness === 'openrouter',
+                        background: contract.implementMode === 'headless' || contract.implementer.harness === 'openrouter',
+                        workspaceId: state.workspaceId ?? undefined,
                         relayId: contract.id,
                         relativePath: state.activeRelativePath ?? undefined
                       }, { timeoutMs: 120_000 })
@@ -394,7 +405,8 @@ export default function AgentRelayPanel() {
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.runReview', {
-                        background: contract.reviewer.harness === 'openrouter',
+                        background: contract.reviewMode === 'headless' || contract.reviewer.harness === 'openrouter',
+                        workspaceId: state.workspaceId ?? undefined,
                         relayId: contract.id,
                         relativePath: state.activeRelativePath ?? undefined
                       }, { timeoutMs: 120_000 })
@@ -417,7 +429,8 @@ export default function AgentRelayPanel() {
                   onPress={() =>
                     void runAction(() =>
                       plugin.request('relay.convertCounterexampleAndFix', {
-                        background: contract.implementer.harness === 'openrouter',
+                        background: contract.implementMode === 'headless' || contract.implementer.harness === 'openrouter',
+                        workspaceId: state.workspaceId ?? undefined,
                         relayId: contract.id,
                         relativePath: state.activeRelativePath ?? undefined
                       }, { timeoutMs: 120_000 })
@@ -426,13 +439,17 @@ export default function AgentRelayPanel() {
                 >
                   {`Convert & Fix (${contract.fixRound}/${contract.maxFixRounds})`}
                 </Button>
-                {isBusy ? (
+                {isBusy && !state.backgroundTurnElsewhere ? (
                   <Button
                     size="sm"
                     variant="outline"
                     tone="danger"
                     icon="stop"
-                    onPress={() => void plugin.request('relay.cancelAction')}
+                    onPress={() => void plugin.request('relay.cancelAction', {
+                      workspaceId: state.workspaceId ?? undefined,
+                      relayId: contract.id,
+                      relativePath: state.activeRelativePath ?? undefined
+                    })}
                   >
                     Cancel
                   </Button>
@@ -689,7 +706,7 @@ export default function AgentRelayPanel() {
               />
 
               <Switch
-                label="Auto-Review when Implement finishes"
+                label="Auto-Review after Implement or Fix"
                 checked={Boolean(contract.autoReview)}
                 disabled={isBusy}
                 onChange={(checked) =>
@@ -716,6 +733,40 @@ export default function AgentRelayPanel() {
 
           <Card title="Verification & Review" description={contract.testCommand}>
             <Stack gap="xs">
+              {state.workspaceId && state.workspacePath && state.activeRelativePath ? (
+                <Collapsible title="Workspace verification approval" open={read(verificationApprovalOpen)}
+                  onChange={(open) => set(verificationApprovalOpen, open)}>
+                  <Stack gap="xs">
+                    <Text size="sm">
+                      {state.verificationApproval?.command
+                        ? `Approved command: ${state.verificationApproval.command} · ${state.verificationApproval.mode === 'local' ? 'Local' : 'Docker'}`
+                        : 'Approve the saved contract command for this workspace.'}
+                    </Text>
+                    <Text size="xs">{state.workspacePath}</Text>
+                    <Text size="sm">Local tests run repository code with the permissions of your Orca user.</Text>
+                    <Row gap="xs" wrap>
+                      {(['docker', 'local'] as const).map((mode) => (
+                        <Button
+                          key={mode}
+                          size="xs"
+                          variant="outline"
+                          disabled={isBusy || !contract.testCommand.trim()}
+                          onPress={() => void runAction(() => plugin.request('relay.approveVerification', {
+                            workspaceId: state.workspaceId!,
+                            workspacePath: state.workspacePath!,
+                            relativePath: state.activeRelativePath!,
+                            relayId: contract.id,
+                            command: contract.testCommand,
+                            mode
+                          }))}
+                        >
+                          {mode === 'local' ? 'Trust Workspace & Approve Local' : 'Approve in Docker'}
+                        </Button>
+                      ))}
+                    </Row>
+                  </Stack>
+                </Collapsible>
+              ) : null}
               <Row gap="xs" align="center">
                 <Input
                   label="Test Command"
@@ -810,6 +861,11 @@ export default function AgentRelayPanel() {
                 </Row>
               </Row>
 
+              {state.lastTestRun?.outputExcerpt ? (
+                <Collapsible title="Test output" open={read(testOutputOpen)} onChange={(open) => set(testOutputOpen, open)}>
+                  <Code block>{state.lastTestRun.outputExcerpt}</Code>
+                </Collapsible>
+              ) : null}
               {contract.review.summary ? <Text size="sm">{contract.review.summary}</Text> : null}
 
               {contract.review.counterexample ? (

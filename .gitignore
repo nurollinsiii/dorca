@@ -1,2 +1,18 @@
 node_modules/
 .orca/
+
+# Local *.relay.md contracts, regardless of filename case
+*.[rR][eE][lL][aA][yY].[mM][dD]
+
+# Local credentials
+.env
+.env.*
+.envrc
+.npmrc
+.netrc
+.pypirc
+.git-credentials
+*.pem
+*.key
+*.p12
+*.pfx
