@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "dorca",
   "name": "Dorca",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": {
     "name": "nurollinsiii",
     "url": "https://github.com/nurollinsiii"
@@ -262,5 +262,23 @@
     { "kind": "terminal:read" },
     { "kind": "notifications:show" }
   ],
-  "icon": "assets/agent-relay-icon.png"
+  "icon": "assets/dorca-icon.png",
+  "cover": {
+    "path": "assets/dorca-cover.png",
+    "alt": "Dorca, an orca wearing teal glasses, alongside the words Plan. Implement. Review."
+  },
+  "screenshots": [
+    {
+      "path": "assets/dorca-sequential-planning.png",
+      "alt": "Dorca contract editor with a sample goal, edge case, and three sequential planning agents.",
+      "caption": "Give the planning agents a goal and review the plan they produce.",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/dorca-review-findings.png",
+      "alt": "Dorca read-only review showing a failed test and the structured counterexample.",
+      "caption": "See the test result, what went wrong, and the concrete issue to fix.",
+      "theme": "dark"
+    }
+  ]
 }

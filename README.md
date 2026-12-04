@@ -1,19 +1,21 @@
 # Dorca
 
+![Dorca, a glasses-wearing orca, with the tagline Plan. Implement. Review.](./assets/dorca-cover.png)
+
 Dorca is an Orca ADE plugin for planning a code change with up to three agents, handing an approved plan to an implementer, and reviewing the resulting diff and test output with a separate read-only agent. A `.relay.md` contract carries the goal, scope, edge cases, plan, and review verdict between phases.
 
 Dorca builds on Carlos Manuel Díaz’s [Agent Relay](https://github.com/CarlosManuelDiaz/agent-relay). His original commit and [MIT license](./LICENSE) are part of this repository.
 
 ## Install
 
-Dorca v0.2.0 requires Orca 1.4.248 or later. Check the [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca) or install directly from the [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.2.0).
+Dorca v0.2.1 requires Orca 1.4.248 or later. Check the [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca) or install directly from the [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.2.1).
 
-In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.2.0`, then review the requested access and enable the plugin. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
+In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.2.1`, then review the requested access and enable the plugin. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
 
 You can also install from the CLI.
 
 ```sh
-orca plugin install nurollinsiii/dorca@v0.2.0
+orca plugin install nurollinsiii/dorca@v0.2.1
 ```
 
 ## Quick start
