@@ -8,14 +8,14 @@ Dorca builds on Carlos Manuel Díaz’s [Agent Relay](https://github.com/CarlosM
 
 ## Install
 
-Dorca v0.5.0 adds one-turn planning for small features, carries open review findings through fix rounds, and supports focused verification with a full-suite acceptance check. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.5.0) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
+Dorca v0.5.1 preserves the complete planning proposal through approval and implementation and supports actions on large relay files. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.5.1) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
 
-In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.5.0`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
+In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.5.1`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
 
 You can also install from the CLI.
 
 ```sh
-orca plugin install nurollinsiii/dorca@v0.5.0
+orca plugin install nurollinsiii/dorca@v0.5.1
 ```
 
 ## Quick start

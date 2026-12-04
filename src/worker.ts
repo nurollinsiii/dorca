@@ -1178,6 +1178,27 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
 
     let effectiveContract: RelayContract | null = input?.contract ?? null
+    if (input?.editorDocument) {
+      if (!matchedRel || !diskContract) throw new Error('Save the relay contract in its workspace first.')
+      const { sha256, edit } = input.editorDocument
+      const raw = workspaceFile(ws.workspacePath, matchedRel, 'read').replace(/\r\n/g, '\n')
+      const current = parseRelayMarkdown(raw).contract
+      if (!current || current.id !== diskContract.id) throw new Error('The saved relay identity changed.')
+      diskContract = current
+      let text = raw
+      if (hashText(raw) !== sha256) {
+        const base = serializeRelayMarkdown(current)
+        if (edit && Number.isSafeInteger(edit.start) && Number.isSafeInteger(edit.end) &&
+            edit.start >= 0 && edit.start <= edit.end && edit.end <= base.length && typeof edit.text === 'string') {
+          text = base.slice(0, edit.start) + edit.text + base.slice(edit.end)
+        } else {
+          text = base
+        }
+        if (hashText(text) !== sha256) throw new Error('The editor and saved relay differ. Save the current contract and retry.')
+      }
+      effectiveContract = parseRelayMarkdown(text).contract
+      if (!effectiveContract) throw new Error('The editor document is not a relay contract.')
+    }
     if (!effectiveContract && input?.rawMarkdown) {
       const parsed = parseRelayMarkdown(input.rawMarkdown)
       if (parsed.isRelayContract && parsed.contract) {
@@ -2302,7 +2323,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       const applied = await applyReviewVerdict({
         workspacePath: target.workspacePath,
         relativePath: target.relativePath,
-        contract: input?.contract || input?.rawMarkdown
+        contract: input?.contract || input?.rawMarkdown || input?.editorDocument
           ? { ...target.contract, review: saved?.review ?? target.contract.review }
           : saved ?? target.contract,
         verdict,

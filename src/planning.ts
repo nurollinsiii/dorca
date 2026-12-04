@@ -314,8 +314,8 @@ function parsePlanningQuestions(raw: unknown): PlanningQuestion[] {
 
 export function parsePlanningOutput(stdout: string): PlanningOutput | null {
   const items = (value: unknown) => Array.isArray(value)
-    ? [...new Set(value.slice(0, 24).flatMap((item) =>
-      typeof item === 'string' ? [sanitizeUntrustedText(item.replace(/\s+/g, ' '), 400)] : []
+    ? [...new Set(value.flatMap((item) =>
+      typeof item === 'string' ? [sanitizeUntrustedText(item.replace(/\s+/g, ' '), Infinity)] : []
     ).filter(Boolean))]
     : []
 
@@ -332,9 +332,9 @@ export function parsePlanningOutput(stdout: string): PlanningOutput | null {
     const obj = value as Record<string, unknown>
     if (obj.is_error === true || obj.type === 'error') return null
     if (typeof obj.notes === 'string') {
-      const notes = sanitizeMultilineOutput(obj.notes, 6_000).trim()
+      const notes = sanitizeMultilineOutput(obj.notes, Infinity).trim()
       if (!notes) return null
-      const evidence = items(obj.evidence).slice(0, 8).map((entry) => entry.slice(0, 240))
+      const evidence = items(obj.evidence)
       const structured = Array.isArray(obj.scope) && Array.isArray(obj.edgeCases) &&
         typeof obj.testCommand === 'string' && Array.isArray(obj.openQuestions)
       const openQuestions = parsePlanningQuestions(obj.openQuestions)

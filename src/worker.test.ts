@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { REVIEW_VERDICT_MARKER_END, REVIEW_VERDICT_MARKER_START } from './harnesses'
+import { buildTurnPromptFileContent, REVIEW_VERDICT_MARKER_END, REVIEW_VERDICT_MARKER_START } from './harnesses'
+import { editorActionDocument } from './editor/action-document'
 import { DEFAULT_PLANNING, PLANNING_DEFAULTS_KEY, applyPlanningPreset, getPlanningSteps, parsePlanningConfig, parsePlanningOutput, planningConfigFields, type PlanningConfig } from './planning'
 import { createDefaultRelayContract, isNewRelayTemplate, parseRelayMarkdown, serializeRelayMarkdown } from './relay-format'
 import * as workerModule from './worker'
@@ -445,6 +446,43 @@ test('planning preserves a long plain question and flags invalid answer choices'
   assert.throws(() => parsePlanningOutput(JSON.stringify({ response: JSON.stringify(invalid) })), /planning choice is incomplete/)
 })
 
+test('a proposal preserves its full scope, edge cases and supporting references', () => {
+  const scope = Array.from({ length: 26 }, (_, index) => `src/report-${index}.ts`)
+  const edgeCases = ['Check each timing boundary. '.repeat(18).trim() + ' Include the final event.']
+  const result = parsePlanningOutput(JSON.stringify({
+    notes: 'Implement the report.', scope, edgeCases, evidence: scope, testCommand: 'npm test', openQuestions: []
+  }))
+  assert.deepEqual(result?.proposal?.scope, scope)
+  assert.deepEqual(result?.proposal?.edgeCases, edgeCases)
+  assert.ok(result?.notes.endsWith('- src/report-25.ts'))
+})
+
+test('large relay actions use the saved file, preserve small unsaved edits, and reject stale drafts', async () => {
+  const wsDir = mkdtempSync(path.join(tmpdir(), 'dorca-large-editor-'))
+  const relativePath = 'large.relay.md'
+  const fullPath = path.join(wsDir, relativePath)
+  const saved = createDefaultRelayContract({ goal: 'Check a large report.', edgeCases: [],
+    extraSections: [{ heading: 'Evidence', body: '界'.repeat(24_000) }] })
+  const args = { relativePath, relayId: saved.id }
+  const raw = serializeRelayMarkdown(saved)
+  writeFileSync(fullPath, raw.replace(/\n/g, '\r\n'))
+  const worker = await mountWorker(workerModule, { host: createWorkspaceHost(wsDir) })
+  try {
+    const compact = await editorActionDocument(raw, saved, args)
+    assert.ok(compact.editorDocument && !compact.editorDocument.edit)
+    assert.ok(JSON.stringify(compact).length < 200)
+    assert.match((await worker.request('relay.runImplement', { ...args, ...compact })).message, /Edge Case/)
+    const draft = await editorActionDocument(serializeRelayMarkdown({ ...saved, goal: ' ' }), saved, args)
+    assert.ok(draft.editorDocument?.edit)
+    assert.match((await worker.request('relay.runImplement', { ...args, ...draft })).message, /Goal must/)
+    writeFileSync(fullPath, raw.replace('Check a large report.', 'An external change to the current goal.'))
+    assert.match((await worker.request('relay.runImplement', { ...args, ...draft })).message, /editor and saved relay differ/)
+  } finally {
+    await worker.deactivate()
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
 test('planning uses only enabled agents in the initial run and refinements', async () => {
   const team = applyPlanningPreset(DEFAULT_PLANNING, 'team')
   assert.deepEqual(getPlanningSteps(DEFAULT_PLANNING).map(({ slot }) => slot), ['drafter'])
@@ -478,6 +516,8 @@ test('planning uses only enabled agents in the initial run and refinements', asy
     const fullPath = path.join(wsDir, relativePath)
     writeFileSync(fullPath, serializeRelayMarkdown(contract))
     const prompts: string[] = []
+    const longPlan = 'Final documentation plan.\n' + 'Current behavior.\n'.repeat(500) +
+      '## Ordered implementation steps\nFinal verification step.'
     setExecRunnerForTests(async (command, args) => {
       if (command === 'git') {
         const stdout = args[0] === 'status' ? ' M docs/parser.md\n' : '+Example change to the parser documentation\n'
@@ -486,7 +526,7 @@ test('planning uses only enabled agents in the initial run and refinements', asy
       assert.equal(path.basename(command), bin)
       const turnFile = args.find((arg) => arg.startsWith('Read '))!.split(' ')[1]!
       prompts.push(readFileSync(path.join(wsDir, turnFile), 'utf8'))
-      return { exitCode: 0, stdout: JSON.stringify({ notes: 'Final documentation plan.' }), stderr: '' }
+      return { exitCode: 0, stdout: JSON.stringify({ notes: longPlan }), stderr: '' }
     })
     worker = await mountWorker(workerModule, { host: createWorkspaceHost(wsDir) })
     const input = { relayId: contract.id, relativePath }
@@ -503,11 +543,14 @@ test('planning uses only enabled agents in the initial run and refinements', asy
     assert.match(prompts[0]!, /optional additions as deferred follow-ups outside the proposed scope/)
     assert.match(prompts[1]!, /Cover existing examples/)
     assert.match(prompts[1]!, /Synthesize the final implementation plan/)
-    const approved = await worker.request('relay.approvePlan', input)
+    const approveDocument = await editorActionDocument(serializeRelayMarkdown(contract), contract, input)
+    const approved = await worker.request('relay.approvePlan', { ...input, ...approveDocument })
     assert.equal(approved.ok, true)
     const saved = parseRelayMarkdown(readFileSync(fullPath, 'utf8')).contract
     assert.deepEqual(saved?.planning, planning)
-    assert.equal(saved?.approvedPlan?.text, 'Final documentation plan.')
+    assert.equal(saved?.approvedPlan?.text, longPlan)
+    assert.ok(buildTurnPromptFileContent({ role: 'implement', contract: saved!, contractRelativePath: relativePath })
+      .includes(longPlan))
 
     // The review challenges the approach and sends its evidence back to the enabled planner.
     const failure = {
