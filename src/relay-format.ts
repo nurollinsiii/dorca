@@ -1,4 +1,5 @@
 import {
+  parseTestCommandSpec,
   sanitizeMultilineOutput,
   sanitizeUntrustedText,
   validateEffortLevel,
@@ -12,7 +13,7 @@ import {
   type HarnessId,
   type MaxFixRounds
 } from './security'
-import { parsePlanningConfig, planningConfigFields, type PlanningConfig } from './planning'
+import { parsePlanningConfig, planningConfigFields, type PlanningConfig, type PlanningProposal, type ProposedField } from './planning'
 
 export type RelayPhase = 'plan' | 'implement' | 'review' | 'fix' | 'gate' | 'accepted'
 export type VerdictStatus = 'PENDING' | 'PASS' | 'FAIL'
@@ -92,6 +93,26 @@ export const DEFAULT_GOAL_PLACEHOLDER =
   'Describe the exact objective of this change in 1-3 clear sentences.'
 export const DEFAULT_EDGE_CASE_PLACEHOLDER =
   'Describe at least 1 plausible edge case or failure mode that tests must catch.'
+
+export function applyPlanningProposal(
+  contract: RelayContract, proposal: PlanningProposal | undefined, fields: readonly ProposedField[]
+): RelayContract {
+  if (!proposal) return contract
+  const existingEdges = contract.edgeCases.filter((item) =>
+    item.text.trim() && item.text.trim() !== DEFAULT_EDGE_CASE_PLACEHOLDER)
+  const suggestedEdges = proposal.edgeCases
+    .filter((text) => text !== DEFAULT_EDGE_CASE_PLACEHOLDER && !existingEdges.some((item) => item.text.trim() === text))
+    .map((text) => ({ text, checked: false }))
+  const suggestedCommand = parseTestCommandSpec(proposal.testCommand)
+  const testCommand = fields.includes('testCommand') && suggestedCommand.ok ? suggestedCommand.spec.display : contract.testCommand
+  return {
+    ...contract,
+    ...(fields.includes('scope') && proposal.scope.length ? { scope: proposal.scope } : {}),
+    ...(fields.includes('edgeCases') && suggestedEdges.length ? { edgeCases: [...existingEdges, ...suggestedEdges] } : {}),
+    testCommand,
+    ...(testCommand !== contract.testCommand ? { lastTestStatus: 'not run' } : {})
+  }
+}
 
 export function createEmptyCounterexample(): ReviewCounterexample {
   return {

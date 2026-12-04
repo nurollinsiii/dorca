@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "dorca",
   "name": "Dorca",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "author": {
     "name": "nurollinsiii",
     "url": "https://github.com/nurollinsiii"
@@ -39,7 +39,7 @@
         "id": "new-relay-contract",
         "title": "New Relay Contract",
         "extension": ".relay.md",
-        "template": "templates/default.relay.md"
+        "template": "templates/default.md"
       }
     ],
     "panels": [
@@ -199,8 +199,8 @@
       },
       {
         "key": "defaultAutoReviewOnDone",
-        "title": "Auto-Review on Implement Done",
-        "description": "Default for new contracts: automatically run tests + Review when an interactive Implement/Fix tab finishes.",
+        "title": "Auto-Review after Implement or Fix",
+        "description": "Default for new contracts. Automatically run tests and Review when an interactive or headless Implement or Fix finishes successfully.",
         "type": "boolean",
         "default": false
       },
@@ -260,6 +260,7 @@
     { "kind": "agent:read" },
     { "kind": "agent:launch" },
     { "kind": "terminal:read" },
+    { "kind": "terminal:send" },
     { "kind": "notifications:show" }
   ],
   "icon": "assets/dorca-icon.png",
@@ -275,7 +276,7 @@
       "theme": "dark"
     },
     {
-      "path": "assets/dorca-review-findings.png",
+      "path": "assets/dorca-review-editor.png",
       "alt": "Dorca read-only review showing a failed test and the structured counterexample.",
       "caption": "See the test result, what went wrong, and the concrete issue to fix.",
       "theme": "dark"

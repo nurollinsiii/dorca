@@ -113,7 +113,7 @@ test('renders Agent Relay pipeline card and triggers worker actions from panel c
   assert.ok(panel.find({ text: 'Verdict: FAIL' }))
 
   await panel.select({ label: 'Implement Mode' }, 'headless')
-  await panel.toggle({ label: 'Auto-Review when Implement finishes' })
+  await panel.toggle({ label: 'Auto-Review after Implement or Fix' })
   await panel.type({ label: 'Test Command' }, 'php artisan test', { replace: true, submit: true })
   assert.equal(configUpdates, 3)
 

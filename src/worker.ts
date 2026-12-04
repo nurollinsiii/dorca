@@ -1,9 +1,13 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, lstatSync } from 'node:fs'
-import { getOpenRouterModels, getOpenRouterUsage, runOpenRouterTurn } from './openrouter'
+import { existsSync, readdirSync, lstatSync, realpathSync } from 'node:fs'
+import { getOpenRouterModels, getOpenRouterUsage, runOpenRouterTurn, type OpenRouterTurnUsage } from './openrouter'
 import { workspaceFile } from './workspace-files'
-import { runIsolatedTests, runIsolatedCommand, type TestPolicy } from './test-sandbox'
+import {
+  GIT_EVIDENCE_DIFF_FLAGS, GIT_EVIDENCE_NOISE_PATHS, GIT_EVIDENCE_STATUS_FLAGS,
+  runIsolatedTests, runIsolatedCommand, type TestPolicy
+} from './test-sandbox'
+import { runLocalVerification } from './test-host'
 import os from 'node:os'
 import path from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
@@ -23,6 +27,9 @@ import { OPENROUTER_SECRET } from './protocol'
 import type {
   ActiveSessionInfo,
   ContractFileSummary,
+  ContractOperation,
+  RelayApproveVerificationInput,
+  RelayApprovePlanInput,
   RelayCaptureVerdictInput,
   RelayCommandResult,
   RelayContractActionInput,
@@ -32,7 +39,8 @@ import type {
   RelayPluginState,
   RelayRunPlanningInput,
   RelayUpdateContractConfigInput,
-  TestRunResult
+  TestRunResult,
+  VerificationApproval
 } from './protocol'
 import {
   PLANNING_OUTPUT_SCHEMA,
@@ -49,6 +57,7 @@ import {
   type PlanningProgress
 } from './planning'
 import {
+  applyPlanningProposal,
   buildSuggestedCommitMessage,
   convertCounterexampleToEdgeCase,
   createDefaultRelayContract,
@@ -91,6 +100,10 @@ type PlanningRun = {
   contributions: PlanningContribution[]
   totalTurns: number
   feedback: string
+  initialDepth?: 'focused' | 'deep'
+  skipRevision?: true
+  clarificationQuestions?: string[]
+  clarificationAnswer?: string
   currentAgent?: PlanningAgent
   startedAt?: number
   error?: string
@@ -102,6 +115,13 @@ function hashText(text: string): string {
 
 function planFingerprint(contract: RelayContract, text: string): string {
   return hashText(JSON.stringify([planningBrief(contract), text]))
+}
+
+function planningProposalToken(run: PlanningRun): string | undefined {
+  const final = run.contributions.at(-1)
+  if (final?.proposal && run.contributions.length === run.totalTurns) {
+    return hashText(JSON.stringify([run.brief, run.totalTurns, final.notes, final.proposal]))
+  }
 }
 
 function isPlanApproved(contract: RelayContract): boolean {
@@ -138,6 +158,21 @@ export interface ExecCommandOutput {
   stdout: string
   stderr: string
   timedOut?: boolean
+  openRouterUsage?: OpenRouterTurnUsage
+}
+
+function withOpenRouterUsage(contract: RelayContract, role: RelayTurnRole, usage?: OpenRouterTurnUsage): RelayContract {
+  if (!usage) return contract
+  const reported = [
+    usage.promptTokens === null ? null : `${usage.promptTokens} input tokens`,
+    usage.completionTokens === null ? null : `${usage.completionTokens} output tokens`,
+    usage.cost === null ? null : `${usage.cost} credits`
+  ].filter(Boolean)
+  if (reported.length === 0) return contract
+  return {
+    ...contract,
+    handoffLog: [...contract.handoffLog, `${new Date().toISOString()} [${role}] OpenRouter reported ${reported.join(', ')}.`]
+  }
 }
 
 export type ExecRunner = (
@@ -566,6 +601,12 @@ interface DefaultPluginSettings {
   customCommandTemplate: string
 }
 
+interface TurnContract {
+  workspaceId: string
+  relayId: string
+  relativePath: string
+}
+
 function statusBarForState(
   contract: RelayContract | null,
   activeSession: ActiveSessionInfo | null
@@ -622,8 +663,10 @@ export default async function activate(orca: OrcaWorkerApi) {
   const modelsCache: Partial<Record<HarnessId, ModelOption[]>> = {}
   const refreshingModels = new Set<HarnessId>()
   let activeSession: ActiveSessionInfo | null = null
-  let activeSessionContract: { workspaceId: string; relayId: string; relativePath: string } | null = null
-  let lastInteractiveSession: ActiveSessionInfo | null = null
+  let activeSessionContract: TurnContract | null = null
+  let headlessActionContract: TurnContract | null = null
+  let operation: { owner: TurnContract; status: ContractOperation } | null = null
+  let lastInteractiveSession: { session: ActiveSessionInfo; owner: TurnContract } | null = null
   let pendingLaunch: PendingLaunchOverride | null = null
   const reviewerTerminals = new Set<string>()
   const autoReviewedTerminals = new Set<string>()
@@ -640,6 +683,8 @@ export default async function activate(orca: OrcaWorkerApi) {
     cleanup: () => void
   } {
     const controller = new AbortController()
+    headlessActionContract = null
+    operation = null
     activeActionAbort = controller
     const onExternalAbort = () => controller.abort()
     if (external) {
@@ -659,20 +704,40 @@ export default async function activate(orca: OrcaWorkerApi) {
     return { ok: false, message: 'A Relay action is already running.', state: await buildState() }
   }
 
+  function trackOperation(
+    target: { workspaceId: string; relativePath: string | null; contract: RelayContract },
+    kind: ContractOperation['kind']
+  ): void {
+    operation = {
+      owner: { workspaceId: target.workspaceId, relayId: target.contract.id,
+        relativePath: contractDocument(target.relativePath, target.contract).writtenPath },
+      status: { kind, state: 'running' }
+    }
+  }
+
+  function finishOperation(state: 'failed' | 'stopped'): void {
+    if (operation) operation.status.state = state
+  }
+
   async function handleActionError(
     err: unknown,
     signal: AbortSignal
   ): Promise<RelayCommandResult> {
     busy = false
     if (err instanceof RelayCanceledError || signal.aborted) {
+      finishOperation('stopped')
       pendingLaunch = null
-      if (activeSession?.state === 'working' && activeSession.mode === 'headless') {
-        activeSession = { ...activeSession, state: 'blocked' }
+      if (headlessActionContract && activeSession?.mode === 'headless') {
+        activeSession = { ...activeSession, state: 'canceled' }
       }
       lastError = null
       lastNotice = 'Canceled active Dorca operation.'
       const state = await publishState()
       return { ok: false, message: lastNotice, state }
+    }
+    finishOperation('failed')
+    if (headlessActionContract && activeSession?.mode === 'headless') {
+      activeSession = { ...activeSession, state: 'blocked' }
     }
     lastError = err instanceof Error ? err.message : String(err)
     const state = await publishState()
@@ -838,11 +903,14 @@ export default async function activate(orca: OrcaWorkerApi) {
     if (!run || (run.brief !== brief && run.initialDiskBrief !== brief)) return
     const complete = run.contributions.length === run.totalTurns
     const running = runningPlanningKey === key
+    const proposalToken = !running && complete ? planningProposalToken(run) : undefined
     return {
       brief: run.brief,
-      status: running ? 'running' : complete ? 'ready' : 'paused',
+      status: running ? 'running' : complete ? 'ready' : run.clarificationQuestions?.length ? 'clarification' : 'paused',
       contributions: run.contributions,
       totalTurns: run.totalTurns,
+      ...(proposalToken ? { proposalToken } : {}),
+      ...(!running && run.clarificationQuestions?.length ? { clarificationQuestions: run.clarificationQuestions } : {}),
       ...(!complete && run.currentAgent ? { currentAgent: run.currentAgent } : {}),
       ...(running && run.startedAt ? { startedAt: run.startedAt } : {}),
       ...(run.error ? { error: run.error } : {})
@@ -900,6 +968,21 @@ export default async function activate(orca: OrcaWorkerApi) {
     const planningProgress = activeEntry && ws.workspaceId
       ? await buildPlanningProgress(ws.workspaceId, activeEntry.relativePath, activeEntry.contract)
       : undefined
+    const lastTest = ws.workspaceId ? testByWs[ws.workspaceId] : undefined
+    const lastTestRun = lastTest && activeEntry && (
+      lastTest.contractId
+        ? lastTest.contractId === activeEntry.contract.id && lastTest.relativePath === activeEntry.relativePath
+        : activeEntry.contract.lastTestStatus.endsWith(` @ ${lastTest.ranAt}`)
+    ) ? lastTest : null
+    const verificationApproval = ws.workspaceId && ws.workspacePath
+      ? await readVerificationApproval(ws.workspaceId, ws.workspacePath) : undefined
+    const sessionMatches = activeSessionContract?.workspaceId === ws.workspaceId &&
+      activeSessionContract?.relativePath === activeRel && activeSessionContract?.relayId === activeEntry?.contract.id
+    const operationMatches = operation && operation.owner.workspaceId === ws.workspaceId &&
+      operation.owner.relativePath === activeRel && operation.owner.relayId === activeEntry?.contract.id
+    const otherHeadlessContract = Boolean((operation && !operationMatches) || (headlessActionContract && !sessionMatches))
+    const currentOperation = operationMatches && operation && (busy || operation.status.state !== 'running')
+      ? { ...operation.status } : undefined
     const state: RelayPluginState = {
       workspaceId: ws.workspaceId,
       workspaceName: ws.workspaceName,
@@ -910,11 +993,17 @@ export default async function activate(orca: OrcaWorkerApi) {
       activeContract: activeEntry?.contract ?? null,
       harnesses: cachedHarnesses,
       modelsByHarness: { ...modelsCache },
-      activeSession,
-      resumableSession: lastInteractiveSession,
-      lastTestRun: ws.workspaceId ? testByWs[ws.workspaceId] ?? null : null,
-      lastGitDiffSummary,
-      scopeDrift: lastScopeDrift,
+      activeSession: sessionMatches ? activeSession : null,
+      ...(currentOperation ? { operation: currentOperation } : {}),
+      ...(sessionMatches && activeSession?.mode === 'interactive' && activeSession.terminalId && orca.host.has('terminal.close')
+        ? { canStopInteractive: true } : {}),
+      resumableSession: lastInteractiveSession && lastInteractiveSession.owner.workspaceId === ws.workspaceId &&
+        lastInteractiveSession.owner.relativePath === activeRel && lastInteractiveSession.owner.relayId === activeEntry?.contract.id
+        ? lastInteractiveSession.session : null,
+      lastTestRun,
+      ...(verificationApproval ? { verificationApproval } : {}),
+      lastGitDiffSummary: otherHeadlessContract ? '' : lastGitDiffSummary,
+      scopeDrift: otherHeadlessContract ? [] : lastScopeDrift,
       ...(planningProgress ? { planningProgress } : {}),
       suggestedCommitMessage:
         activeEntry?.contract &&
@@ -922,11 +1011,12 @@ export default async function activate(orca: OrcaWorkerApi) {
           ? buildSuggestedCommitMessage(activeEntry.contract)
           : null,
       busy,
-      lastNotice,
-      lastError: lastError ?? fixError
+      ...(busy && otherHeadlessContract ? { backgroundTurnElsewhere: true } : {}),
+      lastNotice: otherHeadlessContract ? null : lastNotice,
+      lastError: (otherHeadlessContract ? null : lastError) ?? fixError
     }
 
-    const sb = statusBarForState(state.activeContract, activeSession)
+    const sb = statusBarForState(state.activeContract, state.activeSession)
     try {
       await orca.host.call('statusBar.update', {
         id: 'relay-phase',
@@ -951,14 +1041,17 @@ export default async function activate(orca: OrcaWorkerApi) {
    * Resolves the exact target contract using explicit editor input (`relayId` / `contract` /
    * `relativePath`) so multiple `.relay.md` files never get mixed up.
    */
-  async function resolveTargetContract(input?: RelayContractActionInput): Promise<{
+  async function resolveTargetContract(
+    input?: RelayContractActionInput,
+    pinnedWorkspace?: { workspaceId: string; workspacePath: string }
+  ): Promise<{
     workspaceId: string
     workspacePath: string
     relativePath: string | null
     contract: RelayContract
     diskContract: RelayContract | null
   }> {
-    const ws = await resolveFocusedWorkspace()
+    const ws = pinnedWorkspace ?? await resolveFocusedWorkspace()
     if (!ws.workspaceId || !ws.workspacePath) {
       throw new Error('No focused local workspace with a repository path.')
     }
@@ -1024,7 +1117,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       throw new Error('Contract identity does not match the selected file.')
     }
 
-    if (matchedRel) {
+    if (matchedRel && !pinnedWorkspace) {
       activeByWs[ws.workspaceId] = matchedRel
       await orca.storage.set(STORAGE_ACTIVE_CONTRACT_BY_WS, activeByWs as unknown as JsonValue)
     }
@@ -1049,9 +1142,11 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
-  function persistContractToDisk(workspacePath: string, relativePath: string | null, contract: RelayContract) {
+  function persistContractToDisk(
+    workspacePath: string, relativePath: string | null, contract: RelayContract, expectedHash?: string
+  ) {
     const doc = contractDocument(relativePath, contract)
-    workspaceFile(workspacePath, doc.writtenPath, 'write', doc.markdown)
+    workspaceFile(workspacePath, doc.writtenPath, expectedHash ? 'writeChecked' : 'write', doc.markdown, expectedHash)
     return doc
   }
 
@@ -1115,6 +1210,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       const target = await resolveTargetContract(input)
       const { disk, contract, relativePath } = readPlanningContract(target)
       selectedPath = relativePath
+      trackOperation(target, 'plan')
       const goalError = validateContractForImplement(contract).errors.find((error) => error.startsWith('Goal'))
       if (goalError) throw new Error('Describe your goal before running planning.')
       if (isPlanApproved(contract)) throw new Error('This plan is already approved.')
@@ -1126,23 +1222,34 @@ export default async function activate(orca: OrcaWorkerApi) {
       const prev = saved?.brief === brief && (diskBrief === saved.initialDiskBrief || diskBrief === brief)
         ? saved : null
       const feedback = typeof input?.feedback === 'string' ? sanitizeMultilineOutput(input.feedback, 4_000).trim() : ''
-      if (feedback && (!prev || prev.contributions.length !== prev.totalTurns)) {
+      const awaitingClarification = Boolean(prev?.clarificationQuestions?.length)
+      if (awaitingClarification && !feedback) {
+        throw new Error('Answer the draft questions to continue planning.')
+      }
+      if (feedback && !awaitingClarification && (!prev || prev.contributions.length !== prev.totalTurns)) {
         throw new Error('Finish the current planning sequence before adding refinement feedback.')
       }
       if (prev && prev.contributions.length === prev.totalTurns && !feedback) {
         throw new Error('Review the proposed plan, then approve it or enter feedback to refine it.')
       }
       const planning = contract.planning!
-      const initialSteps = getPlanningSteps(planning)
+      // Checkpoints from older versions used the deep schedule exclusively.
+      const initialDepth = prev ? (prev.initialDepth ?? 'deep') : (planning.depth ?? 'focused')
+      const scheduleConfig = { ...planning, depth: initialDepth === 'deep' ? initialDepth : undefined }
+      let initialSteps = getPlanningSteps(scheduleConfig, false, prev?.skipRevision)
       const refinementSteps = getPlanningSteps(planning, true)
       const stepAt = (index: number) =>
         initialSteps[index] ?? refinementSteps[(index - initialSteps.length) % refinementSteps.length]!
+      const clarificationAnswer = awaitingClarification ? feedback : prev?.clarificationAnswer
       checkpoint = {
         brief,
         initialDiskBrief: diskBrief,
         contributions: prev?.contributions ?? [],
-        totalTurns: prev ? prev.totalTurns + (feedback ? refinementSteps.length : 0) : initialSteps.length,
-        feedback: feedback || prev?.feedback || ''
+        totalTurns: prev ? prev.totalTurns + (feedback && !awaitingClarification ? refinementSteps.length : 0) : initialSteps.length,
+        feedback: (awaitingClarification ? prev?.feedback : feedback || prev?.feedback) || '',
+        initialDepth,
+        ...(clarificationAnswer ? { clarificationAnswer } : {}),
+        ...(prev?.skipRevision ? { skipRevision: true } : {})
       }
       runningPlanningKey = key
       const turnFile = `.orca/relay/plan-${key.slice(-32)}.turn.md`
@@ -1169,19 +1276,32 @@ export default async function activate(orca: OrcaWorkerApi) {
         })
         const context = `Planning turn ${index + 1} (${agent.harness}, ${agent.model || 'harness default'}, ${agent.effort})`
         if ('error' in invocation) throw new Error(`${context}: ${invocation.error}`)
-        const prompt = buildPlanningPrompt(contract, step, checkpoint.contributions, checkpoint.feedback)
+        const final = index === checkpoint.totalTurns - 1
+        const prompt = buildPlanningPrompt(contract, step, checkpoint.contributions, checkpoint.feedback, final,
+          checkpoint.clarificationAnswer)
         workspaceFile(target.workspacePath, turnFile, 'write', prompt)
         const output = await runCommandExecFile(invocation.executable.command, invocation.args,
           target.workspacePath, 600_000, cancelable.signal)
         throwIfAborted(cancelable.signal)
-        const notes = output.exitCode === 0 ? parsePlanningOutput(output.stdout) : null
-        if (!notes) {
+        const result = output.exitCode === 0 ? parsePlanningOutput(output.stdout) : null
+        if (!result) {
           const detail = output.timedOut ? 'Timed out after 10 minutes.' :
             output.exitCode === 0 ? 'The agent did not return a usable planning response.' :
               sanitizeUntrustedText(output.stderr || output.stdout, 1800) || `Exited with code ${output.exitCode}.`
           throw new Error(`${context}: ${detail}`)
         }
-        checkpoint.contributions = [...checkpoint.contributions, { agent, notes, elapsedMs: Date.now() - turnStartedAt }]
+        const clarificationQuestions = index === 0 && !final ? result.proposal?.openQuestions.slice(0, 3) : undefined
+        checkpoint.contributions = [...checkpoint.contributions, {
+          agent, notes: result.notes, elapsedMs: Date.now() - turnStartedAt,
+          ...(final && result.proposal ? { proposal: result.proposal } : {}),
+          ...(clarificationQuestions?.length ? { clarificationQuestions } : {})
+        }]
+        if (clarificationQuestions?.length) checkpoint.clarificationQuestions = clarificationQuestions
+        if (initialDepth === 'focused' && initialSteps.length === 4 && index === 1 && result.groundedAgreement) {
+          checkpoint.skipRevision = true
+          initialSteps = getPlanningSteps(scheduleConfig, false, true)
+          checkpoint.totalTurns -= 1
+        }
         if (checkpoint.contributions.length < checkpoint.totalTurns) {
           checkpoint.currentAgent = planning[stepAt(checkpoint.contributions.length).slot]
         }
@@ -1192,10 +1312,12 @@ export default async function activate(orca: OrcaWorkerApi) {
             ![brief, diskBrief].includes(planningBrief(current))) {
           throw new Error('The contract changed during planning. Run planning again with the current brief.')
         }
+        if (checkpoint.clarificationQuestions?.length) break
       }
     } catch (err) {
       failure = cancelable.signal.aborted ? 'Planning stopped. Completed turns were kept.' :
         sanitizeUntrustedText(err instanceof Error ? err.message : String(err), 2200)
+      finishOperation(cancelable.signal.aborted ? 'stopped' : 'failed')
       if (checkpoint && runningPlanningKey) {
         checkpoint.error = failure
         await orca.storage.set(runningPlanningKey, checkpoint as unknown as JsonValue)
@@ -1215,11 +1337,13 @@ export default async function activate(orca: OrcaWorkerApi) {
       cancelable.cleanup()
     }
     lastError = failure
-    lastNotice = failure ? null : 'Planning complete. Read the proposed plan, then approve it or request a refinement.'
+    lastNotice = failure ? null : checkpoint?.clarificationQuestions?.length
+      ? 'Planning paused for your answers. Continue planning in the contract editor.'
+      : 'Planning complete. Read the proposed plan, then approve it or request a refinement.'
     return { ok: !failure, message: failure ?? lastNotice!, state: await publishState(selectedPath) }
   }
 
-  async function handleApprovePlan(input: RelayContractActionInput): Promise<RelayCommandResult> {
+  async function handleApprovePlan(input: RelayApprovePlanInput): Promise<RelayCommandResult> {
     if (activeActionAbort) return actionInProgress()
     const cancelable = beginCancelableSignal()
     lastError = null
@@ -1232,11 +1356,29 @@ export default async function activate(orca: OrcaWorkerApi) {
           run.contributions.length !== run.totalTurns) {
         throw new Error('Run planning for the current brief before approving a plan.')
       }
-      const text = run.contributions.at(-1)!.notes
+      const { notes: text, proposal } = run.contributions.at(-1)!
+      if (proposal?.openQuestions.length) {
+        throw new Error('Answer the open questions and refine the plan before approving it.')
+      }
+      if (proposal && input.proposalToken !== planningProposalToken(run)) {
+        throw new Error('Review the current proposed plan before approving it.')
+      }
+      const fields = input.proposedFields ?? []
+      if (!Array.isArray(fields) || fields.some((field) => !['scope', 'edgeCases', 'testCommand'].includes(field))) {
+        throw new Error('Choose which of the suggested contract fields to apply.')
+      }
+      if (fields.includes('testCommand') && !parseTestCommandSpec(proposal?.testCommand).ok) {
+        throw new Error('The suggested verification command cannot be used. Refine the plan or keep the existing command.')
+      }
+      const finalContract = applyPlanningProposal(contract, proposal, fields)
+      if (proposal) {
+        const validation = validateContractForImplement(finalContract)
+        if (!validation.ok) throw new Error(validation.errors.join(' '))
+      }
       const now = new Date().toISOString()
       const approved: RelayContract = {
-        ...contract, updatedAt: now,
-        approvedPlan: { fingerprint: planFingerprint(contract, text), text },
+        ...finalContract, updatedAt: now,
+        approvedPlan: { fingerprint: planFingerprint(finalContract, text), text },
         handoffLog: [...contract.handoffLog, `${now} [plan] Human approved the synthesized plan.`]
       }
       const markdown = serializeRelayMarkdown(approved, disk.lineEnding)
@@ -1253,21 +1395,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
-  const DIFF_EXCLUDE_PATHSPECS = [
+  const GIT_EVIDENCE_PATHS = [
     '--',
     '.',
-    ':(exclude)package-lock.json',
-    ':(exclude)pnpm-lock.yaml',
-    ':(exclude)yarn.lock',
-    ':(exclude)bun.lockb',
-    ':(exclude)bun.lock',
-    ':(exclude)composer.lock',
-    ':(exclude)Cargo.lock',
-    ':(exclude)poetry.lock',
-    ':(exclude)uv.lock',
-    ':(exclude)dist/**',
-    ':(exclude).orca/**',
-    ...[...CREDENTIAL_PATH_NAMES, '.env.*'].flatMap((name) => [
+    ...[...CREDENTIAL_PATH_NAMES, '.env.*', '.orca', '*.relay.md', '*.pem', '*.key', '*.p12', '*.pfx'].flatMap((name) => [
       `:(exclude,icase,glob)**/${name}`, `:(exclude,icase,glob)**/${name}/**`
     ])
   ] as const
@@ -1279,22 +1410,33 @@ export default async function activate(orca: OrcaWorkerApi) {
     policy: TestPolicy,
     signal?: AbortSignal
   ): Promise<{ diffText: string; scopeDriftFiles: string[] }> {
+    const diffFlags = [...GIT_EVIDENCE_DIFF_FLAGS, ...GIT_EVIDENCE_PATHS, ...GIT_EVIDENCE_NOISE_PATHS]
+    const verifyGitResult = (result: ExecCommandOutput) => {
+      if (result.exitCode !== 0) throw new Error('Unable to collect Git evidence: ' + sanitizeUntrustedText(result.stderr, 400))
+      return result.stdout
+    }
     const collect = async (args: string[]) => {
       const result = customExecRunnerForTests
         ? await customExecRunnerForTests('git', args, workspacePath, 10_000, signal)
-        : await runIsolatedCommand(workspacePath, testCommand, policy, signal, args)
-      if (result.exitCode !== 0) throw new Error('Unable to collect isolated Git evidence: ' + sanitizeUntrustedText(result.stderr, 400))
-      return result
+        : await runLocalVerification(workspacePath, testCommand, policy, signal, args)
+      return verifyGitResult(result)
     }
-    const statusRes = await collect(['status', '--short', '--ignore-submodules=all'])
-    const diffFlags = ['--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', ...DIFF_EXCLUDE_PATHSPECS]
-    const statRes = await collect(['diff', '--stat', ...diffFlags])
-    const unstagedRes = await collect(['diff', ...diffFlags])
-    const stagedRes = await collect(['diff', '--cached', ...diffFlags])
+    const partsFromGit = customExecRunnerForTests || policy.mode === 'local'
+      ? [
+          await collect(['status', ...GIT_EVIDENCE_STATUS_FLAGS, ...GIT_EVIDENCE_PATHS]),
+          await collect(['diff', '--stat', ...diffFlags]),
+          await collect(['diff', ...diffFlags]),
+          await collect(['diff', '--cached', ...diffFlags])
+        ]
+      : verifyGitResult(await runIsolatedCommand(workspacePath, testCommand, policy, signal, {
+        evidencePaths: GIT_EVIDENCE_PATHS
+      })).split('\0')
+    if (partsFromGit.length !== 4) throw new Error('Git evidence returned an incomplete result.')
+    const [status, stat, unstaged, staged] = partsFromGit as [string, string, string, string]
 
     const changedFiles: string[] = []
-    if (statusRes.stdout.trim()) {
-      for (const line of statusRes.stdout.split('\n')) {
+    if (status.trim()) {
+      for (const line of status.split('\n')) {
         const cleaned = line.trimEnd()
         if (cleaned.length < 4) continue
         const rawPath = cleaned.slice(3).trim()
@@ -1309,21 +1451,21 @@ export default async function activate(orca: OrcaWorkerApi) {
     lastScopeDrift = scopeDriftFiles
 
     const parts: string[] = []
-    if (statusRes.stdout.trim()) {
-      parts.push(`# git status --short\n${statusRes.stdout.trim()}`)
+    if (status.trim()) {
+      parts.push(`# git status --short\n${status.trim()}`)
       const driftTag = scopeDriftFiles.length > 0 ? ` (${scopeDriftFiles.length} out-of-scope)` : ''
-      lastGitDiffSummary = `${changedFiles.length || statusRes.stdout.trim().split('\n').length} changed file(s)${driftTag}`
+      lastGitDiffSummary = `${changedFiles.length || status.trim().split('\n').length} changed file(s)${driftTag}`
     } else {
       lastGitDiffSummary = 'clean working tree'
     }
-    if (statRes.stdout.trim()) {
-      parts.push(`# git diff --stat\n${statRes.stdout.trim()}`)
+    if (stat.trim()) {
+      parts.push(`# git diff --stat\n${stat.trim()}`)
     }
-    if (stagedRes.stdout.trim()) {
-      parts.push(`# Staged Diff (excluding lockfiles/dist)\n${stagedRes.stdout.trim()}`)
+    if (staged.trim()) {
+      parts.push(`# Staged Diff (excluding lockfiles/dist)\n${staged.trim()}`)
     }
-    if (unstagedRes.stdout.trim()) {
-      parts.push(`# Unstaged Diff (excluding lockfiles/dist)\n${unstagedRes.stdout.trim()}`)
+    if (unstaged.trim()) {
+      parts.push(`# Unstaged Diff (excluding lockfiles/dist)\n${unstaged.trim()}`)
     }
     return {
       diffText: parts.join('\n\n') || '(working tree has no git diff)',
@@ -1331,12 +1473,35 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
-  async function testPolicy(): Promise<TestPolicy> {
+  function verificationKey(workspaceId: string): string {
+    return 'verification:' + hashText(workspaceId)
+  }
+
+  async function readVerificationApproval(workspaceId: string, workspacePath: string, settings?: Record<string, unknown>): Promise<VerificationApproval> {
+    const saved = await orca.storage.get(verificationKey(workspaceId)) as {
+      root?: string; mode?: unknown; command?: unknown
+    } | null
+    if (saved && typeof saved.command === 'string' && (saved.mode === 'docker' || saved.mode === 'local')) {
+      try {
+        if (saved.root === realpathSync.native(workspacePath)) {
+          return { mode: saved.mode, command: saved.command, source: 'workspace' }
+        }
+      } catch {
+        // A removed or moved workspace cannot reuse its saved policy.
+      }
+    }
+    const defaults = settings ?? await orca.settings.get()
+    return { mode: 'docker', command: String(defaults.approvedTestCommand ?? ''), source: 'settings' }
+  }
+
+  async function testPolicy(workspaceId: string, workspacePath: string): Promise<TestPolicy> {
     const settings = await orca.settings.get()
+    const approval = await readVerificationApproval(workspaceId, workspacePath, settings)
     return {
       docker: String(settings.testDockerExecutable ?? ''),
       image: String(settings.testImageId ?? ''),
-      command: String(settings.approvedTestCommand ?? ''),
+      command: approval.command,
+      mode: approval.mode,
       gitCommonDir: String(settings.approvedGitCommonDir ?? '')
     }
   }
@@ -1344,15 +1509,18 @@ export default async function activate(orca: OrcaWorkerApi) {
   async function executeTests(
     workspaceId: string,
     workspacePath: string,
-    rawTestCommand: string,
+    relativePath: string | null,
+    contract: RelayContract,
     signal?: AbortSignal
   ): Promise<TestRunResult> {
+    const rawTestCommand = contract.testCommand
     const parsed = parseTestCommandSpec(rawTestCommand)
     if (!parsed.ok) {
       throw new Error(parsed.error)
     }
-    const run = testRunnerForTests ?? runIsolatedTests
-    const output = await run(workspacePath, rawTestCommand, await testPolicy(), signal)
+    const policy = await testPolicy(workspaceId, workspacePath)
+    const run = testRunnerForTests ?? (policy.mode === 'local' ? runLocalVerification : runIsolatedTests)
+    const output = await run(workspacePath, rawTestCommand, policy, signal)
     throwIfAborted(signal)
     const combined = sanitizeMultilineOutput(
       [output.stdout, output.stderr].filter(Boolean).join('\n'),
@@ -1363,7 +1531,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       command: parsed.spec.display,
       exitCode: output.exitCode,
       passed: output.exitCode === 0 && !output.timedOut,
-      outputExcerpt: combined || (output.exitCode === 0 ? 'Tests passed (no output).' : 'Tests failed.')
+      outputExcerpt: combined || (output.exitCode === 0 ? 'Tests passed (no output).' : 'Tests failed.'),
+      ...(relativePath ? { contractId: contract.id, relativePath } : {})
     }
 
     const testByWs = await getStorageMap<TestRunResult>(STORAGE_LAST_TEST_BY_WS)
@@ -1482,7 +1651,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       relayId: options.relayId,
       relativePath: options.relativePath
     }
-    lastInteractiveSession = activeSession
+    lastInteractiveSession = { session: activeSession, owner: activeSessionContract }
 
     return { terminalId, warning: null }
   }
@@ -1492,6 +1661,8 @@ export default async function activate(orca: OrcaWorkerApi) {
     relativePath: string | null
     contract: RelayContract
     verdict: ReviewVerdict
+    expectedHash?: string
+    notifyEditor?: boolean
   }): Promise<{ contract: RelayContract; markdown: string }> {
     const nextPhase: RelayPhase =
       options.verdict.verdict === 'PASS'
@@ -1513,14 +1684,17 @@ export default async function activate(orca: OrcaWorkerApi) {
     const { writtenPath, markdown } = persistContractToDisk(
       options.workspacePath,
       options.relativePath,
-      updated
+      updated,
+      options.expectedHash
     )
-    orca.panels.post('relay.contractUpdated', {
-      relayId: updated.id,
-      relativePath: writtenPath,
-      contract: updated,
-      rawMarkdown: markdown
-    } as unknown as JsonValue)
+    if (options.notifyEditor !== false) {
+      orca.panels.post('relay.contractUpdated', {
+        relayId: updated.id,
+        relativePath: writtenPath,
+        contract: updated,
+        rawMarkdown: markdown
+      } as unknown as JsonValue)
+    }
 
     try {
       await orca.host.call('notifications.show', {
@@ -1536,6 +1710,39 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   // --- Handlers ---
 
+  async function handleApproveVerification(input: RelayApproveVerificationInput): Promise<RelayCommandResult> {
+    if (activeActionAbort) return actionInProgress()
+    const action = beginCancelableSignal()
+    try {
+      if (!input?.workspaceId || !input.workspacePath || !input.relativePath || !input.relayId ||
+          (input.mode !== 'docker' && input.mode !== 'local')) {
+        throw new Error('Select the saved contract and its verification mode before approving the command.')
+      }
+      const target = await resolveTargetContract({
+        workspaceId: input.workspaceId, relativePath: input.relativePath, relayId: input.relayId
+      })
+      const parsed = parseTestCommandSpec(target.diskContract?.testCommand)
+      const requested = parseTestCommandSpec(input.command)
+      if (!parsed.ok) throw new Error(parsed.error)
+      if (!requested.ok || parsed.spec.display !== requested.spec.display) {
+        throw new Error('The saved test command changed. Check it before approving verification.')
+      }
+      const root = realpathSync.native(target.workspacePath)
+      if (input.workspacePath !== target.workspacePath) {
+        throw new Error('The workspace path changed. Check the selected workspace before approving verification.')
+      }
+      throwIfAborted(action.signal)
+      await orca.storage.set(verificationKey(target.workspaceId), { root, mode: input.mode, command: parsed.spec.display })
+      lastError = null
+      lastNotice = `Approved ${parsed.spec.display} for ${input.mode === 'local' ? 'local' : 'Docker'} verification in this workspace.`
+      return { ok: true, message: lastNotice, state: await publishState(target.relativePath ?? undefined) }
+    } catch (err) {
+      return handleActionError(err, action.signal)
+    } finally {
+      action.cleanup()
+    }
+  }
+
   async function handleRunTests(
     input?: RelayContractActionInput,
     signal?: AbortSignal
@@ -1546,12 +1753,16 @@ export default async function activate(orca: OrcaWorkerApi) {
     const cancelable = beginCancelableSignal(signal)
     try {
       const target = await resolveTargetContract(input)
+      trackOperation(target, 'verify')
+      await publishState()
       const testRun = await executeTests(
         target.workspaceId,
         target.workspacePath,
-        target.contract.testCommand,
+        target.relativePath,
+        target.contract,
         cancelable.signal
       )
+      if (!testRun.passed) finishOperation('failed')
       const updated: RelayContract = {
         ...target.contract,
         lastTestStatus: `${testRun.passed ? 'PASS' : 'FAIL'} (exit ${testRun.exitCode ?? '?'}) @ ${testRun.ranAt}`,
@@ -1588,6 +1799,25 @@ export default async function activate(orca: OrcaWorkerApi) {
     return key
   }
 
+  async function startHeadlessTurn(
+    owner: TurnContract,
+    role: RelayTurnRole,
+    config: RelayContract['implementer'],
+    signal: AbortSignal,
+    started?: (state: RelayPluginState) => void
+  ): Promise<void> {
+    activeSession = {
+      role, harness: config.harness, model: config.model, mode: 'headless',
+      terminalId: null, sessionId: null, state: 'working', startedAt: Date.now()
+    }
+    activeSessionContract = owner
+    headlessActionContract = owner
+    lastNotice = null
+    const state = await publishState()
+    throwIfAborted(signal)
+    started?.(state)
+  }
+
   async function runHeadlessTurn(options: {
     role: RelayTurnRole
     config: RelayContract['implementer']
@@ -1600,29 +1830,38 @@ export default async function activate(orca: OrcaWorkerApi) {
     signal: AbortSignal
   }): Promise<ExecCommandOutput> {
     const { role, config, key, prompt, turnFileRelPath, workspacePath, contractPath, customCommandTemplate, signal } = options
-    activeSession = {
-      role, harness: config.harness, model: config.model, mode: 'headless',
-      terminalId: null, sessionId: null, state: 'working', startedAt: Date.now()
+    if (key !== null) {
+      let openRouterUsage: OpenRouterTurnUsage | undefined
+      const stdout = await runOpenRouterTurn({
+        key, model: config.model, review: role === 'review', prompt, workspacePath, contractPath, signal,
+        onUsage: (usage) => { openRouterUsage = usage }
+      })
+      throwIfAborted(signal)
+      return { stdout, stderr: '', exitCode: 0, ...(openRouterUsage ? { openRouterUsage } : {}) }
     }
-    await publishState(contractPath)
-    try {
-      let output: ExecCommandOutput
-      if (key !== null) {
-        const stdout = await runOpenRouterTurn({
-          key, model: config.model, review: role === 'review', prompt, workspacePath, contractPath, signal
-        })
-        output = { stdout, stderr: '', exitCode: 0 }
-      } else {
-        const inv = buildHeadlessInvocation({ ...config, role, turnFileRelPath, customCommandTemplate })
-        if ('error' in inv) throw new Error(inv.error)
-        output = await runCommandExecFile(inv.executable.command, inv.args, workspacePath, 180_000, signal)
-      }
-      activeSession = { ...activeSession, state: output.exitCode === 0 ? 'done' : 'blocked' }
-      return output
-    } catch (err) {
-      activeSession = { ...activeSession, state: 'blocked' }
-      throw err
+    const inv = buildHeadlessInvocation({ ...config, role, turnFileRelPath, customCommandTemplate })
+    if ('error' in inv) throw new Error(inv.error)
+    return runCommandExecFile(inv.executable.command, inv.args, workspacePath, 180_000, signal)
+  }
+
+  async function finishHeadlessImplementation(
+    workspace: { workspaceId: string; workspacePath: string },
+    writtenPath: string,
+    contract: RelayContract,
+    markdown: string,
+    cancelable: ReturnType<typeof beginCancelableSignal>
+  ): Promise<RelayCommandResult> {
+    throwIfAborted(cancelable.signal)
+    if (activeSession) activeSession = { ...activeSession, state: 'done' }
+    if (contract.autoReview) {
+      const owner = { workspaceId: workspace.workspaceId, relativePath: writtenPath, relayId: contract.id }
+      return handleRunReview(owner, undefined, undefined, {
+        ...workspace, cancelable, expectedHash: hashText(markdown)
+      })
     }
+    busy = false
+    const state = await publishState()
+    return { ok: true, message: lastNotice!, state, updatedMarkdown: markdown }
   }
 
   async function handleRunImplement(
@@ -1636,6 +1875,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     const cancelable = beginCancelableSignal(signal)
     try {
       const target = await resolveTargetContract(input)
+      trackOperation(target, 'implement')
       await requireApprovedPlan(target)
       const check = validateContractForImplement(target.contract)
       if (!check.ok) {
@@ -1648,7 +1888,6 @@ export default async function activate(orca: OrcaWorkerApi) {
       const settings = await readSettings()
       const key = await openRouterKey(target.contract.implementer)
       throwIfAborted(cancelable.signal)
-      if (key && started) started(await publishState(target.relativePath ?? undefined))
       const updated: RelayContract = {
         ...target.contract,
         phase: 'implement',
@@ -1671,18 +1910,26 @@ export default async function activate(orca: OrcaWorkerApi) {
       const turnFileRelPath = writeTurnPromptFile(target.workspacePath, updated.id, turnPrompt)
 
       if (updated.implementMode === 'headless') {
+        await startHeadlessTurn({
+          workspaceId: target.workspaceId, relayId: updated.id, relativePath: writtenPath
+        }, 'implement', updated.implementer, cancelable.signal, started)
         const out = await runHeadlessTurn({
           role: 'implement', config: updated.implementer, key, prompt: turnPrompt,
           turnFileRelPath, workspacePath: target.workspacePath, contractPath: writtenPath,
           customCommandTemplate: settings.customCommandTemplate, signal: cancelable.signal
         })
-        if (out.exitCode !== 0) {
+        if (out.exitCode !== 0 || out.timedOut) {
           throw new Error(
             sanitizeUntrustedText(out.stderr || out.stdout || 'Headless implement failed.', 300)
           )
         }
         lastNotice = `Headless Implement finished (${updated.implementer.model || updated.implementer.harness}). ${key ? out.stdout + ' ' : ''}Ready for Review.`
+        const completed = withOpenRouterUsage(updated, 'implement', out.openRouterUsage)
+        const finalMarkdown = completed === updated ? markdown
+          : persistContractToDisk(target.workspacePath, writtenPath, completed, hashText(markdown)).markdown
+        return await finishHeadlessImplementation(target, writtenPath, completed, finalMarkdown, cancelable)
       } else {
+        await publishState()
         const launch = await launchInteractiveTurn({
           workspaceId: target.workspaceId,
           relayId: updated.id,
@@ -1720,14 +1967,28 @@ export default async function activate(orca: OrcaWorkerApi) {
   async function handleRunReview(
     input?: RelayContractActionInput,
     signal?: AbortSignal,
-    started?: (state: RelayPluginState) => void
+    started?: (state: RelayPluginState) => void,
+    continuation?: {
+      workspaceId: string
+      workspacePath: string
+      cancelable: ReturnType<typeof beginCancelableSignal>
+      expectedHash: string
+    }
   ): Promise<RelayCommandResult> {
-    if (activeActionAbort) return actionInProgress()
+    if (activeActionAbort && !continuation) return actionInProgress()
     busy = true
     lastError = null
-    const cancelable = beginCancelableSignal(signal)
+    const cancelable = continuation?.cancelable ?? beginCancelableSignal(signal)
     try {
-      const target = await resolveTargetContract(input)
+      const target = await resolveTargetContract(input, continuation)
+      trackOperation(target, 'review')
+      const { writtenPath: contractPath } = contractDocument(target.relativePath, target.contract)
+      const expectedHash = target.relativePath && (target.contract.reviewMode === 'headless' || continuation)
+        ? hashText(workspaceFile(target.workspacePath, target.relativePath, 'read'))
+        : undefined
+      if (continuation && expectedHash !== continuation.expectedHash) {
+        throw new Error('The contract changed during the background turn. Check it before running Review.')
+      }
       if (target.diskContract?.phase === 'plan' && (target.contract.planning || target.diskContract.planning)) {
         throw new Error('Run Implement before reviewing code changes.')
       }
@@ -1737,21 +1998,28 @@ export default async function activate(orca: OrcaWorkerApi) {
       const settings = await readSettings()
       const key = await openRouterKey(target.contract.reviewer)
       throwIfAborted(cancelable.signal)
-      if (key && started) started(await publishState(target.relativePath ?? undefined))
+      if (target.contract.reviewMode === 'headless') {
+        await startHeadlessTurn({
+          workspaceId: target.workspaceId, relayId: target.contract.id, relativePath: contractPath
+        }, 'review', target.contract.reviewer, cancelable.signal, started)
+      } else {
+        await publishState()
+      }
 
       // 1. Gather real git diff (without noisy lockfiles) + run real tests first
       const { diffText: gitDiff, scopeDriftFiles } = await collectGitDiff(
         target.workspacePath,
         target.contract.scope,
         target.contract.testCommand,
-        await testPolicy(),
+        await testPolicy(target.workspaceId, target.workspacePath),
         cancelable.signal
       )
       throwIfAborted(cancelable.signal)
       const testRun = await executeTests(
         target.workspaceId,
         target.workspacePath,
-        target.contract.testCommand,
+        target.relativePath,
+        target.contract,
         cancelable.signal
       )
       throwIfAborted(cancelable.signal)
@@ -1767,7 +2035,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       const { writtenPath, markdown } =
         reviewingContract.reviewMode === 'headless'
           ? contractDocument(target.relativePath, reviewingContract)
-          : persistContractToDisk(target.workspacePath, target.relativePath, reviewingContract)
+          : persistContractToDisk(target.workspacePath, target.relativePath, reviewingContract, expectedHash)
 
       const turnPrompt = buildTurnPromptFileContent({
         role: 'review',
@@ -1792,21 +2060,35 @@ export default async function activate(orca: OrcaWorkerApi) {
         })
         const parsedVerdict = out.exitCode === 0 && !out.timedOut ? parseReviewVerdictOutput(out.stdout) : null
         if (!parsedVerdict) {
-          if (activeSession) activeSession = { ...activeSession, state: 'blocked' }
           throw new Error(
             `Reviewer did not return valid verdict JSON (exit ${out.exitCode ?? '?'}). Output: ${sanitizeUntrustedText(out.stdout || out.stderr, 220)}`
           )
         }
 
+        if (parsedVerdict.verdict === 'PASS' && !testRun.passed) {
+          const message = 'Verification failed. Check the test output before rerunning Review.'
+          const pending = withOpenRouterUsage({
+            ...reviewingContract,
+            review: { verdict: 'PENDING', summary: message, evidence: '', counterexample: null }
+          }, 'review', out.openRouterUsage)
+          persistContractToDisk(target.workspacePath, writtenPath, pending, expectedHash)
+          trackOperation(target, 'verify')
+          throw new Error(message)
+        }
+
         const applied = await applyReviewVerdict({
           workspacePath: target.workspacePath,
           relativePath: writtenPath,
-          contract: reviewingContract,
-          verdict: parsedVerdict
+          contract: withOpenRouterUsage(reviewingContract, 'review', out.openRouterUsage),
+          verdict: parsedVerdict,
+          expectedHash,
+          // The originating editor's file watcher sees this result. Another worktree may have the same Relay ID.
+          notifyEditor: false
         })
+        if (activeSession) activeSession = { ...activeSession, state: 'done' }
         lastNotice = `Headless Review verdict: ${parsedVerdict.verdict}.`
         busy = false
-        const state = await publishState(writtenPath)
+        const state = await publishState()
         return {
           ok: true,
           message: lastNotice,
@@ -1831,14 +2113,16 @@ export default async function activate(orca: OrcaWorkerApi) {
         throw new Error(launch.warning)
       }
       lastNotice = `Launched Read-Only Reviewer tab (${reviewingContract.reviewer.harness} / ${reviewingContract.reviewer.model || 'default'}). Click "Capture Verdict" when done.`
-      orca.panels.post('relay.contractUpdated', {
-        relayId: reviewingContract.id,
-        relativePath: writtenPath,
-        contract: reviewingContract,
-        rawMarkdown: markdown
-      } as unknown as JsonValue)
+      if (!continuation) {
+        orca.panels.post('relay.contractUpdated', {
+          relayId: reviewingContract.id,
+          relativePath: writtenPath,
+          contract: reviewingContract,
+          rawMarkdown: markdown
+        } as unknown as JsonValue)
+      }
       busy = false
-      const state = await publishState(writtenPath)
+      const state = await publishState(continuation ? undefined : writtenPath)
       return { ok: true, message: lastNotice, state, updatedMarkdown: markdown }
     } catch (err) {
       return handleActionError(err, cancelable.signal)
@@ -1851,6 +2135,8 @@ export default async function activate(orca: OrcaWorkerApi) {
   async function handleCaptureVerdict(
     input?: RelayCaptureVerdictInput
   ): Promise<RelayCommandResult> {
+    if (activeActionAbort) return actionInProgress()
+    headlessActionContract = null
     lastError = null
     try {
       const target = await resolveTargetContract(input)
@@ -1912,6 +2198,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     let fixAttempts: Record<string, FixAttempt> | undefined
     try {
       const target = await resolveTargetContract(input)
+      trackOperation(target, 'fix')
+      const expectedHash = target.relativePath && target.contract.implementMode === 'headless'
+        ? hashText(workspaceFile(target.workspacePath, target.relativePath, 'read'))
+        : undefined
       await requireApprovedPlan(target)
       const updated = convertCounterexampleToEdgeCase(target.contract)
       if (updated.planning && updated.approvedPlan) {
@@ -1923,10 +2213,10 @@ export default async function activate(orca: OrcaWorkerApi) {
       const settings = await readSettings()
       const key = await openRouterKey(target.contract.implementer)
       throwIfAborted(cancelable.signal)
-      if (key && started) started(await publishState(target.relativePath ?? undefined))
 
       // Record the attempt outside the contract so it survives a worker reload without using a round.
-      const { writtenPath, markdown } = contractDocument(target.relativePath, updated)
+      const { writtenPath } = contractDocument(target.relativePath, updated)
+      let completed = updated
       const turnPrompt = buildTurnPromptFileContent({
         role: 'fix',
         contract: updated,
@@ -1944,16 +2234,21 @@ export default async function activate(orca: OrcaWorkerApi) {
       await orca.storage.set(STORAGE_FIX_ATTEMPT_BY_WS, fixAttempts as unknown as JsonValue)
 
       if (updated.implementMode === 'headless') {
+        await startHeadlessTurn({
+          workspaceId: target.workspaceId, relayId: updated.id, relativePath: writtenPath
+        }, 'fix', updated.implementer, cancelable.signal, started)
         const out = await runHeadlessTurn({
           role: 'fix', config: updated.implementer, key, prompt: turnPrompt,
           turnFileRelPath, workspacePath: target.workspacePath, contractPath: writtenPath,
           customCommandTemplate: settings.customCommandTemplate, signal: cancelable.signal
         })
-        if (out.exitCode !== 0) {
+        if (out.exitCode !== 0 || out.timedOut) {
           throw new Error(sanitizeUntrustedText(out.stderr || out.stdout || 'Fix run failed.', 260))
         }
+        completed = withOpenRouterUsage(updated, 'fix', out.openRouterUsage)
         lastNotice = `Fix round ${updated.fixRound}/${updated.maxFixRounds} completed (headless). Re-run Review.`
       } else {
+        await publishState()
         const launch = await launchInteractiveTurn({
           workspaceId: target.workspaceId,
           relayId: updated.id,
@@ -1969,7 +2264,12 @@ export default async function activate(orca: OrcaWorkerApi) {
         lastNotice = `Converted counterexample to test target & launched Fix round ${updated.fixRound}/${updated.maxFixRounds}.`
       }
 
-      workspaceFile(target.workspacePath, writtenPath, 'write', markdown)
+      throwIfAborted(cancelable.signal)
+      const { markdown } = contractDocument(writtenPath, completed)
+      workspaceFile(target.workspacePath, writtenPath, expectedHash ? 'writeChecked' : 'write', markdown, expectedHash)
+      if (updated.implementMode === 'headless') {
+        return await finishHeadlessImplementation(target, writtenPath, completed, markdown, cancelable)
+      }
       orca.panels.post('relay.contractUpdated', {
         relayId: updated.id,
         relativePath: writtenPath,
@@ -1994,14 +2294,14 @@ export default async function activate(orca: OrcaWorkerApi) {
   async function handleGateDecision(input: RelayGateDecisionInput): Promise<RelayCommandResult> {
     if (activeActionAbort) return actionInProgress()
     if (input.decision === 'replanWithFindings') return handleReplanWithFindings(input)
+    headlessActionContract = null
     lastError = null
     try {
       const target = await resolveTargetContract(input)
       if (input.decision === 'resumeSession') {
-        const targetSession =
-          activeSession?.sessionId || activeSession?.terminalId
-            ? activeSession
-            : lastInteractiveSession
+        const owner = lastInteractiveSession?.owner
+        const targetSession = owner && owner.workspaceId === target.workspaceId && owner.relativePath === target.relativePath &&
+          owner.relayId === target.contract.id ? lastInteractiveSession?.session : null
         if (targetSession?.sessionId && orca.host.has('agent.resume')) {
           const res = await orca.host.call('agent.resume', {
             workspaceId: target.workspaceId,
@@ -2073,6 +2373,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     lastNotice = null
     try {
       const target = await resolveTargetContract(input)
+      trackOperation(target, 'replan')
       const relativePath = target.relativePath
       if (!relativePath) throw new Error('Save this Relay contract in the workspace first.')
       const raw = workspaceFile(target.workspacePath, relativePath, 'read')
@@ -2089,7 +2390,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       let diff: string
       try {
         const result = await collectGitDiff(target.workspacePath, previous.scope, previous.testCommand,
-          await testPolicy(), cancelable.signal)
+          await testPolicy(target.workspaceId, target.workspacePath), cancelable.signal)
         diff = sanitizeMultilineOutput(result.diffText, 8_000)
       } catch (err) {
         throwIfAborted(cancelable.signal)
@@ -2164,6 +2465,8 @@ export default async function activate(orca: OrcaWorkerApi) {
   async function handleUpdateContractConfig(
     input: RelayUpdateContractConfigInput
   ): Promise<RelayCommandResult> {
+    if (activeActionAbort) return actionInProgress()
+    headlessActionContract = null
     lastError = null
     try {
       const target = await resolveTargetContract(input)
@@ -2286,6 +2589,8 @@ export default async function activate(orca: OrcaWorkerApi) {
   async function handleCreateContract(
     input?: RelayCreateContractInput
   ): Promise<RelayCommandResult> {
+    if (activeActionAbort) return actionInProgress()
+    headlessActionContract = null
     lastError = null
     try {
       const ws = await resolveFocusedWorkspace()
@@ -2351,7 +2656,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     run: typeof handleRunImplement,
     input: RelayContractActionInput | undefined,
     signal: AbortSignal,
-    startMessage = 'OpenRouter turn in progress.'
+    startMessage: string
   ): Promise<RelayCommandResult> {
     if (!input?.background) return run(input, signal)
 
@@ -2423,24 +2728,56 @@ export default async function activate(orca: OrcaWorkerApi) {
   })
 
   orca.panels.handle('relay.runTests', async (input, { signal }) => handleRunTests(input, signal))
+  orca.panels.handle('relay.approveVerification', async (input) => handleApproveVerification(input))
   orca.panels.handle('relay.runPlanning', async (input, { signal }) =>
     panelTurn(handleRunPlanning, input, signal, 'Planning in progress.'))
   orca.panels.handle('relay.approvePlan', async (input) => handleApprovePlan(input))
   orca.panels.handle('relay.runImplement', async (input, { signal }) =>
-    panelTurn(handleRunImplement, input, signal)
+    panelTurn(handleRunImplement, input, signal, 'Headless Implement in progress.')
   )
-  orca.panels.handle('relay.runReview', async (input, { signal }) => panelTurn(handleRunReview, input, signal))
+  orca.panels.handle('relay.runReview', async (input, { signal }) =>
+    panelTurn(handleRunReview, input, signal, 'Headless Review in progress.'))
   orca.panels.handle('relay.captureVerdict', async (input) => handleCaptureVerdict(input))
   orca.panels.handle('relay.convertCounterexampleAndFix', async (input, { signal }) =>
-    panelTurn(handleConvertCounterexampleAndFix, input, signal)
+    panelTurn(handleConvertCounterexampleAndFix, input, signal, 'Headless Fix in progress.')
   )
   orca.panels.handle('relay.gateDecision', async (input) => handleGateDecision(input))
   orca.panels.handle('relay.updateContractConfig', async (input) =>
     handleUpdateContractConfig(input)
   )
-  orca.panels.handle('relay.cancelAction', async () => {
+  orca.panels.handle('relay.cancelAction', async (input) => {
+    if (input?.terminalId) {
+      const session = activeSession
+      const owner = activeSessionContract
+      if (activeActionAbort || !session || !owner || session.mode !== 'interactive' ||
+          (session.state !== 'working' && session.state !== 'waiting' && session.state !== 'blocked') ||
+          input.terminalId !== session.terminalId || input.workspaceId !== owner.workspaceId ||
+          input.relativePath !== owner.relativePath || input.relayId !== owner.relayId ||
+          !orca.host.has('terminal.close')) {
+        return { ok: false, message: 'Open the matching Orca agent tab to stop it.' }
+      }
+      const stopped = { ...session, state: 'canceled' as const }
+      activeSession = stopped
+      try {
+        await orca.host.call('terminal.close', { terminalId: input.terminalId })
+      } catch (err) {
+        if (activeSession === stopped) activeSession = session
+        return { ok: false, message: sanitizeUntrustedText(err instanceof Error ? err.message : String(err), 400) }
+      }
+      if (activeSession === stopped) activeSession = { ...stopped, terminalId: null }
+      if (lastInteractiveSession?.session.terminalId === input.terminalId) lastInteractiveSession = null
+      lastNotice = 'Stopped the Orca agent tab.'
+      await publishState()
+      return { ok: true, message: lastNotice }
+    }
     if (!activeActionAbort) {
       return { ok: false, message: 'No active command running.' }
+    }
+    const owner = operation?.owner ?? headlessActionContract
+    if (owner && ((input?.workspaceId && input.workspaceId !== owner.workspaceId) ||
+        (input?.relativePath && input.relativePath !== owner.relativePath) ||
+        (input?.relayId && input.relayId !== owner.relayId))) {
+      return { ok: false, message: 'Open the contract that started this background turn to cancel it.' }
     }
     activeActionAbort.abort()
     lastNotice = 'Canceled active Dorca operation.'
@@ -2479,17 +2816,17 @@ export default async function activate(orca: OrcaWorkerApi) {
   })
 
   orca.commands.register('agentRelay.runImplement', async (_args, { signal }) => {
-    const res = await handleRunImplement(undefined, signal)
+    const res = await panelTurn(handleRunImplement, { background: true }, signal, 'Headless Implement in progress.')
     return res.message
   })
 
   orca.commands.register('agentRelay.runReview', async (_args, { signal }) => {
-    const res = await handleRunReview(undefined, signal)
+    const res = await panelTurn(handleRunReview, { background: true }, signal, 'Headless Review in progress.')
     return res.message
   })
 
   orca.commands.register('agentRelay.fixCounterexample', async (_args, { signal }) => {
-    const res = await handleConvertCounterexampleAndFix(undefined, signal)
+    const res = await panelTurn(handleConvertCounterexampleAndFix, { background: true }, signal, 'Headless Fix in progress.')
     return res.message
   })
 
@@ -2506,7 +2843,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   })
 
   orca.events.on('agent.status.changed', async (payload) => {
-    if (!activeSession?.terminalId || payload.terminalId !== activeSession.terminalId) return
+    if (!activeSession?.terminalId || activeSession.state === 'canceled' || payload.terminalId !== activeSession.terminalId) return
     const sessionContract = activeSessionContract
 
     activeSession = {
@@ -2515,8 +2852,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
       state: payload.state
     }
-    if (activeSession.mode === 'interactive') {
-      lastInteractiveSession = activeSession
+    if (activeSession.mode === 'interactive' && sessionContract) {
+      lastInteractiveSession = { session: activeSession, owner: sessionContract }
     }
     if (activeSession.role === 'review' && payload.terminalId) {
       reviewerTerminals.add(payload.terminalId)
