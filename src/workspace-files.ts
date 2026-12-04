@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { promisify } from 'node:util'
 import { existsSync, realpathSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -144,7 +145,7 @@ with ExitStack() as stack:
         raise ValueError("Unknown workspace operation")
 `
 
-export function workspaceFile(root: string, rel: string, action: 'read' | 'write' | 'create' | 'createExclusive' | 'writeChecked' | 'remove' | 'list', content = '', expectedHash = ''): string {
+function brokerInvocation(root: string, rel: string, action: string, expectedHash: string) {
   const python = process.env.AGENT_RELAY_PYTHON || (process.platform === 'win32'
     ? path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', 'Python313', 'python.exe')
     : '/usr/bin/python3')
@@ -157,12 +158,27 @@ export function workspaceFile(root: string, rel: string, action: 'read' | 'write
   }
   const interpreter = realpathSync.native(python)
   if (isInside(python) || isInside(interpreter)) throw new Error('The file broker must be installed outside the workspace.')
-  try {
-    return execFileSync(interpreter, ['-I', '-S', '-c', fileProgram, root, rel, action, expectedHash], {
-      cwd: path.dirname(interpreter), input: content, encoding: 'utf8', windowsHide: true,
+  return {
+    interpreter, args: ['-I', '-S', '-c', fileProgram, root, rel, action, expectedHash],
+    options: {
+      cwd: path.dirname(interpreter), encoding: 'utf8' as const, windowsHide: true,
       env: { SystemRoot: process.env.SystemRoot, PATH: path.dirname(interpreter) },
-      stdio: ['pipe', 'pipe', 'pipe'], timeout: 10_000, maxBuffer: 8 * 1024 * 1024
-    })
+      timeout: 10_000, maxBuffer: 8 * 1024 * 1024
+    }
+  }
+}
+
+const execBroker = promisify(execFile)
+
+export async function readWorkspaceFile(root: string, rel: string): Promise<string> {
+  const { interpreter, args, options } = brokerInvocation(root, rel, 'read', '')
+  return (await execBroker(interpreter, args, options)).stdout
+}
+
+export function workspaceFile(root: string, rel: string, action: 'read' | 'write' | 'create' | 'createExclusive' | 'writeChecked' | 'remove' | 'list', content = '', expectedHash = ''): string {
+  const { interpreter, args, options } = brokerInvocation(root, rel, action, expectedHash)
+  try {
+    return execFileSync(interpreter, args, { ...options, input: content, stdio: ['pipe', 'pipe', 'pipe'] })
   } catch (error) {
     const detail = String((error as { stderr?: string }).stderr || "").trim().split("\n").pop()
     throw new Error("Workspace file operation failed: " + (detail || "could not start the file broker"))

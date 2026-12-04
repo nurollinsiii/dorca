@@ -65,9 +65,13 @@ test('renders Agent Relay pipeline card and triggers worker actions from panel c
 
   let acceptCalls = 0
   let configUpdates = 0
+  let stateRequests = 0
   const host = mockHost({
     requests: {
-      'relay.getState': () => statePayload,
+      'relay.getState': () => {
+        stateRequests++
+        return statePayload
+      },
       'relay.updateContractConfig': (input) => {
         configUpdates += 1
         return {
@@ -111,6 +115,9 @@ test('renders Agent Relay pipeline card and triggers worker actions from panel c
   assert.equal(panel.refusals.length, 0)
   assert.ok(panel.find({ text: 'Fix OAuth Race (Review)' }))
   assert.ok(panel.find({ text: 'Verdict: FAIL' }))
+  await panel.emit('agent.status.changed', { workspaceId: 'ws-1', paneKey: 'other-agent', state: 'working', receivedAt: Date.now() })
+  await panel.emit('workspace.changed', { context: null })
+  assert.equal(stateRequests, 1, 'Only mounting the sidebar should request state')
 
   await panel.select({ label: 'Implement Mode' }, 'headless')
   await panel.toggle({ label: 'Auto-Review after Implement or Fix' })
