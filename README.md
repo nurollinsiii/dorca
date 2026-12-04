@@ -26,6 +26,28 @@ orca plugin install nurollinsiii/dorca@v0.2.0
 
 The [step-by-step user guide](./docs/USER_GUIDE.md) covers planning defaults, model selection, test setup, and troubleshooting.
 
+## Screenshots
+
+These examples use a sample contract for a duration parser.
+
+### Set up sequential planning
+
+Describe the goal, scope, and edge case, then choose which agents will draft, critique, and synthesize the plan.
+
+![Dorca contract editor with a sample goal, scope, edge case, and three planning slots](./assets/dorca-sequential-planning.png)
+
+### Pick an implementer and reviewer
+
+This contract uses Codex in an interactive tab to implement the change and Claude Code in the background to review it.
+
+![Implementer and Reviewer cards with separate harness, model, effort, and execution mode controls](./assets/dorca-agent-routing.png)
+
+### Inspect a failed review
+
+The verification result shows the test exit code. The review adds the failing input, expected behavior, actual behavior, and file hint you can use for a Fix or send back to planning.
+
+![Failed npm verification and a read-only review counterexample for a value above the safe integer limit](./assets/dorca-review-findings.png)
+
 ## Agents and models
 
 | Role | Harnesses |
