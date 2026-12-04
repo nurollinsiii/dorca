@@ -5,7 +5,7 @@ import { assert, mockEditorHost, test } from 'orca/testing'
 import { findEditorContractTarget, getWorkflowView, matchesEditorContractTarget } from './editor/workflow'
 import type { RelayPluginState } from './protocol'
 import { DEFAULT_PLANNING } from './planning'
-import { wslWorkspace } from './wsl-agy'
+import { wslWorkspace } from './wsl-harness'
 import {
   buildCliEnv,
   buildHeadlessInvocation,
@@ -52,15 +52,33 @@ test('WSL Antigravity uses the workspace distro and keeps provider arguments sep
   const agy = { command: 'wsl.exe', rawPath: '//wsl.localhost/Ubuntu-24.04/home/dev/.local/bin/agy',
     prefixArgs: ['--distribution', distro, '--cd', directory, '--exec', '/home/dev/.local/bin/agy'] }
   const env = { PATH: '' }
-  assert.equal(detectInstalledHarnesses(env, agy).find(h => h.id === 'antigravity')?.executablePath, agy.rawPath)
+  assert.equal(detectInstalledHarnesses(env, { antigravity: agy }).find(h => h.id === 'antigravity')?.executablePath, agy.rawPath)
   for (const role of ['plan', 'review', 'implement', 'fix'] as const) {
     const invocation = buildHeadlessInvocation({ harness: 'antigravity', model: 'gemini-4-neon-xhigh',
-      effort: 'xhigh', turnFileRelPath: '.orca/relay/plan.turn.md', role, env, agy })
+      effort: 'xhigh', turnFileRelPath: '.orca/relay/plan.turn.md', role, env, workspaceExecutable: agy })
     if ('error' in invocation) assert.fail(invocation.error)
     assert.equal(invocation.executable.command, agy.command)
     assert.deepEqual(invocation.args.slice(0, agy.prefixArgs.length), agy.prefixArgs)
     assert.ok(invocation.args.includes('Read .orca/relay/plan.turn.md and follow all instructions strictly.'))
     assert.equal(invocation.args.includes('--sandbox'), role === 'plan' || role === 'review')
+  }
+})
+
+test('WSL Codex uses the guest working directory and a relative planning schema', () => {
+  const codex = { command: 'wsl.exe', rawPath: '//wsl.localhost/Ubuntu/home/dev/.local/bin/codex',
+    prefixArgs: ['--distribution', 'Ubuntu', '--cd', '/home/dev/Client A', '--exec', '/home/dev/.local/bin/codex'] }
+  const env = { PATH: '' }
+  const harnesses = detectInstalledHarnesses(env, { codex })
+  assert.equal(harnesses.find(h => h.id === 'codex')?.executablePath, codex.rawPath)
+  assert.equal(harnesses.find(h => h.id === 'antigravity')?.installed, false)
+  const invocation = buildHeadlessInvocation({ harness: 'codex', model: 'gpt-6.2-astra', effort: 'max',
+    role: 'plan', turnFileRelPath: '.orca/relay/test.turn.md', outputSchemaPath: '.orca/relay/schema.json', env, workspaceExecutable: codex })
+  if ('error' in invocation) assert.fail(invocation.error)
+  assert.equal(invocation.executable.command, codex.command)
+  assert.deepEqual(invocation.args.slice(0, codex.prefixArgs.length), codex.prefixArgs)
+  for (const [flag, value] of [['-a', 'never'], ['--sandbox', 'read-only'], ['--output-schema', '.orca/relay/schema.json'], ['--model', 'gpt-6.2-astra']] as const) {
+    assert.ok(invocation.args.includes(flag))
+    assert.equal(invocation.args[invocation.args.indexOf(flag) + 1], value)
   }
 })
 

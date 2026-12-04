@@ -6,7 +6,14 @@ import { REVIEW_VERDICT_MARKER_END, REVIEW_VERDICT_MARKER_START } from './harnes
 import { DEFAULT_PLANNING, PLANNING_DEFAULTS_KEY, getPlanningSteps, parsePlanningOutput, planningConfigFields, type PlanningConfig } from './planning'
 import { createDefaultRelayContract, isNewRelayTemplate, parseRelayMarkdown, serializeRelayMarkdown } from './relay-format'
 import * as workerModule from './worker'
-import { detectDefaultTestCommand, setExecRunnerForTests, setOrcaCliRunnerForTests, setTestRunnerForTests } from './worker'
+import { detectDefaultTestCommand, executeHeadlessCommand, setExecRunnerForTests, setOrcaCliRunnerForTests, setTestRunnerForTests } from './worker'
+
+test('a headless process receives EOF when its prompt is provided in argv', async () => {
+  const script = "process.stdin.on('end', () => process.stdout.write(process.argv[1])); process.stdin.resume()"
+  const result = await executeHeadlessCommand(process.execPath, ['-e', script, 'Read the turn file.'], tmpdir(), 5000)
+  assert.equal(result.exitCode, 0, result.stderr)
+  assert.equal(result.stdout, 'Read the turn file.')
+})
 
 function createWorkspaceHost(wsPath: string, settings: Record<string, string | boolean> = {}) {
   return mockHost({

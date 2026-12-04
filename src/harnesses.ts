@@ -311,7 +311,8 @@ export function resolveExecutableOnPath(
 /**
  * Detects which supported agent harnesses are currently installed on this machine.
  */
-export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv(), agy?: ResolvedExecutable): HarnessInfo[] {
+export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv(),
+  workspaceExecutables: Partial<Record<HarnessId, ResolvedExecutable | undefined>> = {}): HarnessInfo[] {
   const order: HarnessId[] = [
     'antigravity',
     'gemini',
@@ -324,7 +325,7 @@ export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv(),
   ]
   return order.map((id) => {
     const meta = HARNESS_META[id]
-    const resolved = resolveHarnessExecutable(id, env, agy)
+    const resolved = resolveHarnessExecutable(id, env, workspaceExecutables[id])
     return {
       id,
       label: meta.label,
@@ -337,8 +338,8 @@ export function detectInstalledHarnesses(env: NodeJS.ProcessEnv = buildCliEnv(),
   })
 }
 
-function resolveHarnessExecutable(id: HarnessId, env: NodeJS.ProcessEnv, agy?: ResolvedExecutable): ResolvedExecutable | null {
-  if (id === 'antigravity' && agy) return agy
+function resolveHarnessExecutable(id: HarnessId, env: NodeJS.ProcessEnv, workspaceExecutable?: ResolvedExecutable): ResolvedExecutable | null {
+  if (workspaceExecutable) return workspaceExecutable
   for (const binary of HARNESS_META[id].binaries) {
     const resolved = resolveExecutableOnPath(binary, env)
     if (resolved) return resolved
@@ -615,7 +616,7 @@ export function buildHeadlessInvocation(options: {
   outputSchemaPath?: string
   customCommandTemplate?: string
   env?: NodeJS.ProcessEnv
-  agy?: ResolvedExecutable
+  workspaceExecutable?: ResolvedExecutable
 }): HeadlessInvocation | { error: string } {
   const env = options.env ?? buildCliEnv()
   const harness = validateHarnessId(options.harness)
@@ -671,7 +672,7 @@ export function buildHeadlessInvocation(options: {
   }
 
   const meta = HARNESS_META[harness]
-  const exe = resolveHarnessExecutable(harness, env, options.agy)
+  const exe = resolveHarnessExecutable(harness, env, options.workspaceExecutable)
   if (!exe) {
     return { error: `${meta.label} CLI was not found on PATH.` }
   }

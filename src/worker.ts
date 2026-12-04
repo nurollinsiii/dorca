@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, lstatSync, realpathSync } from 'node:fs'
 import { getOpenRouterModels, getOpenRouterUsage, runOpenRouterTurn, type OpenRouterTurnUsage } from './openrouter'
 import { workspaceFile } from './workspace-files'
-import { resolveWslAgy } from './wsl-agy'
+import { resolveWslHarness } from './wsl-harness'
 import {
   GIT_EVIDENCE_DIFF_FLAGS, GIT_EVIDENCE_NOISE_PATHS, GIT_EVIDENCE_STATUS_FLAGS,
   runIsolatedTests, runIsolatedCommand, type TestPolicy
@@ -293,7 +293,11 @@ function runCommandExecFile(
   if (process.env.NODE_TEST_CONTEXT) {
     return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
   }
+  return executeHeadlessCommand(command, args, cwd, timeoutMs, signal)
+}
 
+export const executeHeadlessCommand: ExecRunner = (command, args, cwd, timeoutMs, signal) => {
+  if (signal?.aborted) return Promise.reject(new RelayCanceledError())
   const env = buildCliEnv()
   const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(command)
   const spawnCmd = isWinBatch ? env.ComSpec || 'cmd.exe' : command
@@ -353,6 +357,8 @@ function runCommandExecFile(
           })
         }
       )
+      // The prompt is already in argv. Codex also reads piped context until EOF.
+      child.stdin?.end()
     } catch (error) {
       cleanupAbort()
       if (settled) return
@@ -935,7 +941,9 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   async function buildState(selectRelativePath?: string, selectRelayId?: string): Promise<RelayPluginState> {
     const ws = await resolveFocusedWorkspace()
-    const agy = await resolveWslAgy(ws.workspacePath)
+    const [agy, codex] = await Promise.all([
+      resolveWslHarness(ws.workspacePath, 'antigravity'), resolveWslHarness(ws.workspacePath, 'codex')
+    ])
     const scanned = ws.workspacePath ? scanWorkspaceRelayFiles(ws.workspacePath) : []
 
     const activeByWs = await getStorageMap<string>(STORAGE_ACTIVE_CONTRACT_BY_WS)
@@ -1007,7 +1015,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       contracts,
       activeRelativePath: activeRel,
       activeContract: activeEntry?.contract ?? null,
-      harnesses: detectInstalledHarnesses(undefined, agy),
+      harnesses: detectInstalledHarnesses(undefined, { antigravity: agy, codex }),
       modelsByHarness: { ...modelsCache, antigravity: agyModels },
       activeSession: sessionMatches ? activeSession : null,
       ...(currentOperation ? { operation: currentOperation } : {}),
@@ -1297,7 +1305,7 @@ export default async function activate(orca: OrcaWorkerApi) {
 
         const invocation = buildHeadlessInvocation({
           ...agent, role: 'plan', turnFileRelPath: turnFile, outputSchemaPath: schemaFile,
-          agy: agent.harness === 'antigravity' ? await resolveWslAgy(target.workspacePath) : undefined
+          workspaceExecutable: await resolveWslHarness(target.workspacePath, agent.harness)
         })
         const context = `Planning turn ${index + 1} (${agent.harness}, ${agent.model || 'harness default'}, ${agent.effort})`
         if ('error' in invocation) throw new Error(`${context}: ${invocation.error}`)
@@ -1865,7 +1873,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       return { stdout, stderr: '', exitCode: 0, ...(openRouterUsage ? { openRouterUsage } : {}) }
     }
     const inv = buildHeadlessInvocation({ ...config, role, turnFileRelPath, customCommandTemplate,
-      agy: config.harness === 'antigravity' ? await resolveWslAgy(workspacePath) : undefined })
+      workspaceExecutable: await resolveWslHarness(workspacePath, config.harness) })
     if ('error' in inv) throw new Error(inv.error)
     return runCommandExecFile(inv.executable.command, inv.args, workspacePath, 180_000, signal)
   }
@@ -2517,7 +2525,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         if (nextHarness === 'openrouter' && patch.model && !validateModelId(patch.model, nextHarness)) {
           throw new Error('Invalid OpenRouter model ID.')
         }
-        const agy = nextHarness === 'antigravity' ? await resolveWslAgy(target.workspacePath) : undefined
+        const agy = nextHarness === 'antigravity' ? await resolveWslHarness(target.workspacePath, 'antigravity') : undefined
         const availableModelIds = (await ensureModelsLoaded(nextHarness, agy)).map((m) => m.id)
         const reconciled = reconcileModelAndEffort({
           harness: nextHarness,
@@ -2715,7 +2723,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
     if (harness === 'antigravity') {
       const ws = await resolveFocusedWorkspace()
-      const agy = await resolveWslAgy(ws.workspacePath)
+      const agy = await resolveWslHarness(ws.workspacePath, 'antigravity')
       if (agy) return { harness, models: await ensureModelsLoaded(harness, agy, true, signal) }
     }
     const models = await discoverModelsForHarness(harness, signal)
