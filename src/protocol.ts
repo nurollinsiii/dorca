@@ -99,6 +99,7 @@ export interface RelayContractActionInput {
   relativePath?: string
   contract?: RelayContract
   rawMarkdown?: string
+  editorDocument?: { sha256: string; edit?: { start: number; end: number; text: string } }
 }
 
 export interface RelayRunPlanningInput extends RelayContractActionInput {

@@ -1,6 +1,7 @@
 import { hasPassingFullSuite, suggestFocusedTestCommand } from '../test-evidence'
 import type { EditorSession } from 'orca/frame'
 import { openReviewFindings } from '../review-findings'
+import { editorActionDocument } from './action-document'
 import type { HarnessInfo, ModelOption } from '../harnesses'
 import type { ContractOperation, RelayCommandResult, RelayPluginState } from '../protocol'
 import {
@@ -203,12 +204,11 @@ async function runWorkerAction(
     const background = method === 'relay.runPlanning' || method === 'relay.runReview' || method === 'relay.runTests' ||
       ((method === 'relay.runImplement' || method === 'relay.convertCounterexampleAndFix') &&
         (contract.implementMode === 'headless' || contract.implementer.harness === 'openrouter'))
+    const args = { ...editorTarget, background, ...extraPayload }
+    const saved = editorTarget && matchesEditorContractTarget(editorTarget, state.pluginState)
+      ? state.pluginState?.activeContract ?? null : null
     const res = await callWorker<RelayCommandResult>(method, method === 'relay.createContract' ? {} : {
-      ...editorTarget,
-      contract,
-      background,
-      rawMarkdown: state.rawText,
-      ...extraPayload
+      ...args, ...await editorActionDocument(state.rawText, saved, args)
     })
 
     state.pluginState = res.state
