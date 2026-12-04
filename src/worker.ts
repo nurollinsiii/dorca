@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, lstatSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, type Dirent } from 'node:fs'
+import { readdir, lstat } from 'node:fs/promises'
 import { getOpenRouterModels, getOpenRouterUsage, runOpenRouterTurn, type OpenRouterTurnUsage } from './openrouter'
-import { workspaceFile } from './workspace-files'
+import { readWorkspaceFile, workspaceFile } from './workspace-files'
 import { resolveWslHarness } from './wsl-harness'
 import {
   GIT_EVIDENCE_DIFF_FLAGS, GIT_EVIDENCE_NOISE_PATHS, GIT_EVIDENCE_STATUS_FLAGS,
@@ -478,11 +479,11 @@ function extractTerminalHandleFromCliResult(resObj: Record<string, unknown> | nu
 /**
  * Scans a workspace root (and up to depth 2 subdirectories) for `*.relay.md` contracts.
  */
-export function scanWorkspaceRelayFiles(workspacePath: string): {
+export async function scanWorkspaceRelayFiles(workspacePath: string): Promise<{
   relativePath: string
   contract: RelayContract
-}[] {
-  if (!workspacePath || !existsSync(workspacePath)) return []
+}[]> {
+  if (!workspacePath) return []
   const results: { relativePath: string; contract: RelayContract }[] = []
   const skipDirs = new Set([
     '.git',
@@ -497,40 +498,32 @@ export function scanWorkspaceRelayFiles(workspacePath: string): {
   ])
 
   let candidates = 0
-  const visit = (dir: string, depth: number) => {
-    if (candidates >= 40 || depth > 2) return
-    let entries: string[]
+  const visit = async (dir: string, depth: number) => {
+    let entries: Dirent[]
     try {
-      entries = readdirSync(dir)
+      entries = await readdir(dir, { withFileTypes: true })
     } catch {
       return
     }
-    for (const name of entries) {
+    const pluginDirectory = entries.some(entry => entry.name === 'orca-plugin.json')
+    for (const entry of entries) {
       if (candidates >= 40) return
+      const name = entry.name
       const full = path.join(dir, name)
-      let st
-      try {
-        st = lstatSync(full)
-        if (st.isSymbolicLink()) continue
-      } catch {
-        continue
-      }
-      if (st.isDirectory()) {
-        const isPluginTemplateDir =
-          name === 'templates' && existsSync(path.join(dir, 'orca-plugin.json'))
-        if (!skipDirs.has(name) && !isPluginTemplateDir) {
-          visit(full, depth + 1)
+      if (entry.isDirectory()) {
+        if (depth < 2 && !skipDirs.has(name) && !(name === 'templates' && pluginDirectory)) {
+          await visit(full, depth + 1)
         }
         continue
       }
-      if (!st.isFile() || !name.toLowerCase().endsWith('.relay.md')) continue
-      if (st.size > 8 * 1024 * 1024) continue
-      candidates++
+      if (!entry.isFile() || !name.toLowerCase().endsWith('.relay.md')) continue
       try {
-        const raw = workspaceFile(workspacePath, path.relative(workspacePath, full).split(path.sep).join('/'), 'read')
+        if ((await lstat(full)).size > 8 * 1024 * 1024) continue
+        candidates++
+        const rel = path.relative(workspacePath, full).split(path.sep).join('/')
+        const raw = await readWorkspaceFile(workspacePath, rel)
         const parsed = parseRelayMarkdown(raw)
         if (parsed.isRelayContract && parsed.contract) {
-          const rel = path.relative(workspacePath, full).replace(/\\/g, '/')
           results.push({ relativePath: rel, contract: parsed.contract })
         }
       } catch {
@@ -539,7 +532,7 @@ export function scanWorkspaceRelayFiles(workspacePath: string): {
     }
   }
 
-  visit(workspacePath, 0)
+  await visit(workspacePath, 0)
   results.sort((a, b) => b.contract.updatedAt.localeCompare(a.contract.updatedAt))
   return results
 }
@@ -687,6 +680,14 @@ export default async function activate(orca: OrcaWorkerApi) {
   let lastError: string | null = null
   let lastGitDiffSummary = ''
   let lastScopeDrift: string[] = []
+  let latestView: RelayPluginState | null = null
+  let workspaceContextKey: string | undefined
+  let viewRequest = 0
+  let latestViewRequest = 0
+  let stateRevision = 0
+  let refreshScheduled = false
+  let pendingRefresh: 'workspace' | 'session' | null = null
+  let pendingCompletion: { session: ActiveSessionInfo; terminalId: string; owner: TurnContract } | null = null
 
   function beginCancelableSignal(external?: AbortSignal): {
     signal: AbortSignal
@@ -705,7 +706,10 @@ export default async function activate(orca: OrcaWorkerApi) {
       signal: controller.signal,
       cleanup: () => {
         if (external) external.removeEventListener('abort', onExternalAbort)
-        if (activeActionAbort === controller) activeActionAbort = null
+        if (activeActionAbort === controller) {
+          activeActionAbort = null
+          scheduleCompletion()
+        }
       }
     }
   }
@@ -853,7 +857,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         // Ignore storage write failures
       }
       if (JSON.stringify(discovered) !== prevJson) {
-        void publishState()
+        scheduleRefresh('workspace')
       }
     }
     return modelsCache[harness] ?? []
@@ -939,12 +943,14 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
-  async function buildState(selectRelativePath?: string, selectRelayId?: string): Promise<RelayPluginState> {
+  async function buildState(selectRelativePath?: string, selectRelayId?: string, request = ++viewRequest): Promise<RelayPluginState> {
+    const revision = stateRevision
+    const contextAtStart = workspaceContextKey
     const ws = await resolveFocusedWorkspace()
     const [agy, codex] = await Promise.all([
       resolveWslHarness(ws.workspacePath, 'antigravity'), resolveWslHarness(ws.workspacePath, 'codex')
     ])
-    const scanned = ws.workspacePath ? scanWorkspaceRelayFiles(ws.workspacePath) : []
+    const scanned = ws.workspacePath ? await scanWorkspaceRelayFiles(ws.workspacePath) : []
 
     const activeByWs = await getStorageMap<string>(STORAGE_ACTIVE_CONTRACT_BY_WS)
     const testByWs = await getStorageMap<TestRunResult>(STORAGE_LAST_TEST_BY_WS)
@@ -955,7 +961,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     let activeRel: string | null = null
     if (selected) {
       activeRel = selected.relativePath
-      if (ws.workspaceId) {
+      if (ws.workspaceId && activeByWs[ws.workspaceId] !== activeRel) {
         activeByWs[ws.workspaceId] = activeRel
         await orca.storage.set(STORAGE_ACTIVE_CONTRACT_BY_WS, activeByWs as unknown as JsonValue)
       }
@@ -1000,6 +1006,9 @@ export default async function activate(orca: OrcaWorkerApi) {
     ) ? lastTest : null
     const verificationApproval = ws.workspaceId && ws.workspacePath
       ? await readVerificationApproval(ws.workspaceId, ws.workspacePath) : undefined
+    // An action may have saved a new verdict while the asynchronous scan was reading
+    // the old contract. Never pair that old verdict with the newly finished operation.
+    if (revision !== stateRevision) return buildState(selectRelativePath, selectRelayId, request)
     const sessionMatches = activeSessionContract?.workspaceId === ws.workspaceId &&
       activeSessionContract?.relativePath === activeRel && activeSessionContract?.relayId === activeEntry?.contract.id
     const operationMatches = operation && operation.owner.workspaceId === ws.workspaceId &&
@@ -1040,6 +1049,15 @@ export default async function activate(orca: OrcaWorkerApi) {
       lastError: (otherHeadlessContract ? null : lastError) ?? fixError
     }
 
+    if (contextAtStart === workspaceContextKey && request >= latestViewRequest) {
+      latestViewRequest = request
+      latestView = state
+      await updateStatusBar(state)
+    }
+    return state
+  }
+
+  async function updateStatusBar(state: RelayPluginState): Promise<void> {
     const sb = statusBarForState(state.activeContract, state.activeSession)
     try {
       await orca.host.call('statusBar.update', {
@@ -1051,14 +1069,42 @@ export default async function activate(orca: OrcaWorkerApi) {
     } catch {
       // Ignore if status bar is unavailable in tests
     }
-
-    return state
   }
 
   async function publishState(selectRelativePath?: string): Promise<RelayPluginState> {
+    stateRevision++
     const state = await buildState(selectRelativePath)
-    orca.panels.post('relay.stateChanged', state as unknown as JsonValue)
+    if (latestView) orca.panels.post('relay.stateChanged', latestView as unknown as JsonValue)
     return state
+  }
+
+  // Orca counts an event as pending until its handler returns. Keep both workspace
+  // discovery and terminal completion work out of that acknowledgement path.
+  function scheduleRefresh(kind: 'workspace' | 'session') {
+    if (pendingRefresh !== 'workspace') pendingRefresh = kind
+    if (refreshScheduled) return
+    refreshScheduled = true
+    setTimeout(async () => {
+      const refresh = pendingRefresh
+      pendingRefresh = null
+      try {
+        if (refresh === 'workspace' || !latestView) {
+          await publishState()
+        } else if (activeSessionContract && latestView.workspaceId === activeSessionContract.workspaceId &&
+            latestView.activeRelativePath === activeSessionContract.relativePath &&
+            latestView.activeContract?.id === activeSessionContract.relayId) {
+          const state = { ...latestView, activeSession, resumableSession: lastInteractiveSession?.session ?? null }
+          latestView = state
+          orca.panels.post('relay.stateChanged', state as unknown as JsonValue)
+          await updateStatusBar(state)
+        }
+      } catch (error) {
+        orca.log('Dorca could not refresh the workspace view: ' + String(error))
+      } finally {
+        refreshScheduled = false
+        if (pendingRefresh) scheduleRefresh(pendingRefresh)
+      }
+    }, 100)
   }
 
   /**
@@ -1083,7 +1129,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       throw new Error('The agent session belongs to a different workspace.')
     }
 
-    const scanned = scanWorkspaceRelayFiles(ws.workspacePath)
+    const scanned = await scanWorkspaceRelayFiles(ws.workspacePath)
     const activeByWs = await getStorageMap<string>(STORAGE_ACTIVE_CONTRACT_BY_WS)
 
     let matchedRel: string | null = null
@@ -2865,76 +2911,68 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   // --- Register Events ---
 
-  orca.events.on('workspace.changed', async () => {
+  orca.events.on('workspace.changed', ({ context }) => {
+    // Orca also sends workspace.changed when a terminal's status or title changes.
+    const key = JSON.stringify([context?.workspaceId, context?.displayName, context?.branch])
+    if (workspaceContextKey === key) return
+    workspaceContextKey = key
+    latestView = null
     lastScopeDrift = []
-    await publishState()
+    scheduleRefresh('workspace')
   })
 
-  orca.events.on('agent.status.changed', async (payload) => {
-    if (!activeSession?.terminalId || activeSession.state === 'canceled' || payload.terminalId !== activeSession.terminalId) return
-    const sessionContract = activeSessionContract
+  const completingTerminals = new Set<string>()
+  function scheduleCompletion() {
+    if (!pendingCompletion || activeActionAbort) return
+    const completion = pendingCompletion
+    pendingCompletion = null
+    const { session, terminalId, owner } = completion
+    if (completingTerminals.has(terminalId)) return
+    completingTerminals.add(terminalId)
+    setTimeout(() => {
+      void finishInteractiveSession(session, terminalId, owner)
+        .catch(error => orca.log('Dorca could not complete the interactive handoff: ' + String(error)))
+        .finally(() => completingTerminals.delete(terminalId))
+    }, 0)
+  }
 
-    activeSession = {
-      ...activeSession,
-      ...(payload.terminalId ? { terminalId: payload.terminalId } : {}),
-      ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
-      state: payload.state
-    }
-    if (activeSession.mode === 'interactive' && sessionContract) {
-      lastInteractiveSession = { session: activeSession, owner: sessionContract }
-    }
-    if (activeSession.role === 'review' && payload.terminalId) {
-      reviewerTerminals.add(payload.terminalId)
-    }
-
-    // In Interactive Review mode, attempt auto-capture once Reviewer finishes
-    if (
-      activeSession.role === 'review' &&
-      activeSession.mode === 'interactive' &&
-      payload.state === 'done' &&
-      sessionContract &&
-      activeSession.terminalId &&
-      orca.host.has('terminal.read')
-    ) {
-      try {
-        const readRes = await orca.host.call('terminal.read', {
-          terminalId: activeSession.terminalId,
-          maxLines: 500
-        })
-        const autoVerdict = parseReviewVerdictOutput(readRes.lines.join('\n'))
-        if (autoVerdict) {
-          await handleCaptureVerdict({ ...sessionContract, verdict: autoVerdict })
-          return
-        }
-      } catch {
-        // Ignore auto-capture failure; user can still click Capture Verdict
+  async function finishInteractiveSession(session: ActiveSessionInfo, terminalId: string, owner: TurnContract) {
+    const stillDone = () => activeSession?.terminalId === terminalId &&
+      activeSession.startedAt === session.startedAt && activeSession.state === 'done'
+    if (!stillDone() || busy || activeActionAbort) return
+    if (session.role === 'review') {
+      if (!orca.host.has('terminal.read')) return
+      const result = await orca.host.call('terminal.read', { terminalId, maxLines: 500 })
+      const verdict = parseReviewVerdictOutput(result.lines.join('\n'))
+      if (verdict && stillDone()) await handleCaptureVerdict({ ...owner, verdict })
+    } else if (!autoReviewedTerminals.has(terminalId)) {
+      const { contract } = await resolveTargetContract(owner)
+      if (stillDone() && !busy && !activeActionAbort && contract.autoReview &&
+          (contract.phase === 'implement' || contract.phase === 'fix')) {
+        autoReviewedTerminals.add(terminalId)
+        await handleRunReview(owner)
       }
     }
+  }
 
-    // Auto-Review when an interactive Implement or Fix session finishes
-    if (
-      (activeSession.role === 'implement' || activeSession.role === 'fix') &&
-      activeSession.mode === 'interactive' &&
-      payload.state === 'done' &&
-      sessionContract &&
-      !busy
-    ) {
-      const terminalKey = activeSession.terminalId || `${activeSession.role}:${activeSession.startedAt}`
-      if (!autoReviewedTerminals.has(terminalKey)) {
-        try {
-          const { contract } = await resolveTargetContract(sessionContract)
-          if (contract.autoReview && (contract.phase === 'implement' || contract.phase === 'fix')) {
-            autoReviewedTerminals.add(terminalKey)
-            await handleRunReview(sessionContract)
-            return
-          }
-        } catch {
-          // A closed or switched workspace leaves the review available for a manual run.
-        }
+  orca.events.on('agent.status.changed', (payload) => {
+    const terminalId = payload.terminalId
+    if (!terminalId || activeSession?.terminalId !== terminalId || activeSession.state === 'canceled') return
+    const sessionId = payload.sessionId || activeSession.sessionId
+    if (activeSession.state === payload.state && activeSession.sessionId === sessionId) return
+
+    activeSession = { ...activeSession, sessionId, state: payload.state }
+    const session = activeSession
+    const owner = activeSessionContract
+    if (session.mode === 'interactive' && owner) {
+      lastInteractiveSession = { session, owner }
+      if (session.role === 'review') reviewerTerminals.add(terminalId)
+      if (session.state === 'done') {
+        pendingCompletion = { session, terminalId, owner }
+        scheduleCompletion()
       }
     }
-
-    await publishState()
+    scheduleRefresh('session')
   })
 
   // --- Register Hooks (synchronous fast path before any await) ---
@@ -2985,6 +3023,6 @@ export default async function activate(orca: OrcaWorkerApi) {
     return next(event)
   })
 
-  // Initial status bar sync on worker startup
-  await publishState()
+  // Register hooks and report ready before probing harnesses or reading the workspace.
+  scheduleRefresh('workspace')
 }

@@ -9,7 +9,6 @@ import {
   EmptyState,
   Heading,
   Input,
-  on,
   plugin,
   read,
   Row,
@@ -188,16 +187,6 @@ export function setup(ctx: PanelContext) {
   ctx.subscriptions.push(
     plugin.on('relay.stateChanged', (nextState) => {
       applyPanelState(nextState)
-    })
-  )
-  ctx.subscriptions.push(
-    on('workspace.changed', () => {
-      void refreshState()
-    })
-  )
-  ctx.subscriptions.push(
-    on('agent.status.changed', () => {
-      void refreshState()
     })
   )
   void refreshState()

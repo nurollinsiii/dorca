@@ -60,6 +60,39 @@ function createWorkspaceHost(wsPath: string, settings: Record<string, string | b
   })
 }
 
+async function waitUntil(condition: () => boolean, message: string) {
+  const deadline = Date.now() + 10_000
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, message)
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+}
+
+test('startup and workspace notifications acknowledge before discovery, and terminal renames share one scan', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'relay-workspace-events-'))
+  const host = createWorkspaceHost(root)
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // Orca reads the current context once when a workspace.changed handler subscribes.
+    assert.equal(host.callsOf('workspace.list').length, 0)
+    const context = { workspaceId: 'ws-test-1', displayName: 'demo-repo', branch: 'feat/relay-mvp', terminals: [] }
+    await Promise.all(Array.from({ length: 128 }, (_, i) => worker.emit('workspace.changed', {
+      context: { ...context, terminals: [{ id: 'term-1', title: String(i) }] }
+    })))
+    assert.equal(host.callsOf('workspace.list').length, 0)
+    await waitUntil(() => worker.posts.some(p => p.event === 'relay.stateChanged'), 'Initial workspace should be published')
+    assert.equal(host.callsOf('workspace.list').length, 1)
+    host.respond('workspace.readContext', null)
+    await worker.emit('workspace.changed', { context: null })
+    await waitUntil(() => worker.posts.some(p => p.event === 'relay.stateChanged' &&
+      (p.payload as { workspaceId: string | null }).workspaceId === null), 'Leaving the workspace should clear the view')
+    assert.equal(host.callsOf('workspace.list').length, 1)
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('verification approval binds the exact saved command and selected workspace', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'dorca-verification-'))
   const relativePath = 'verify.relay.md'
@@ -687,15 +720,31 @@ test('full relay lifecycle: create -> plan gate -> implement -> headless review 
     const turnFileAbs = path.join(wsDir, '.orca', 'relay', `${validContract.id}.turn.md`)
     assert.equal(existsSync(turnFileAbs), true)
 
+    const reads = host.callsOf('workspace.readContext').length
+    const posts = worker.posts.length
+    const terminalEvent = { workspaceId: 'ws-test-1', paneKey: 'pane-impl', terminalId: implTermId!, receivedAt: Date.now() }
+    await Promise.all(Array.from({ length: 128 }, (_, i) => worker.emit('agent.status.changed', {
+      ...terminalEvent, state: i % 2 ? 'waiting' : 'working'
+    })))
+    await waitUntil(() => worker.posts.length > posts, 'The final agent status should reach the editor')
+    assert.equal(worker.posts.length, posts + 1)
+    assert.equal((worker.posts.at(-1)?.payload as { activeSession: { state: string } }).activeSession.state, 'waiting')
+    assert.equal(host.callsOf('workspace.readContext').length, reads)
+
     const otherSelected = await worker.request('relay.getState', { selectRelativePath: 'other.relay.md' })
     assert.equal(otherSelected.activeContract?.id, otherContract.id)
-    await worker.emit('agent.status.changed', {
-      workspaceId: 'ws-test-1',
-      paneKey: 'pane-impl',
-      terminalId: implTermId!,
-      state: 'done',
-      receivedAt: Date.now()
+    let automaticTestRuns = 0
+    setTestRunnerForTests(async () => {
+      automaticTestRuns++
+      return { exitCode: 1, stdout: 'FAIL empty input test', stderr: '' }
     })
+    const beforeDone = worker.posts.length
+    await Promise.all(Array.from({ length: 128 }, () => worker.emit('agent.status.changed', { ...terminalEvent, state: 'done' })))
+    assert.equal(automaticTestRuns, 0, 'Acknowledgements must not wait for the reviewer')
+    await waitUntil(() => worker.posts.slice(beforeDone).some(p => p.event === 'relay.stateChanged' &&
+      (p.payload as { lastNotice?: string }).lastNotice?.startsWith('Headless Review verdict:') &&
+      (p.payload as { activeContract?: { phase: string } }).activeContract?.phase === 'gate'), 'Review should finish publishing')
+    assert.equal(automaticTestRuns, 1)
     const postAutoState = await worker.request('relay.getState', { selectRelayId: validContract.id })
     assert.equal(postAutoState.activeContract?.phase, 'gate')
     assert.equal(readFileSync(otherPath, 'utf8'), otherMarkdown)
