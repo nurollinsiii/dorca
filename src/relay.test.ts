@@ -7,6 +7,7 @@ import type { RelayPluginState } from './protocol'
 import { DEFAULT_PLANNING } from './planning'
 import { wslWorkspace } from './wsl-harness'
 import {
+  applyInteractiveLaunchFlags,
   buildCliEnv,
   buildHeadlessInvocation,
   buildInteractiveLaunchPlan,
@@ -467,6 +468,33 @@ test('Codex suggestions use the visible entries in its local model catalog', asy
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
+})
+
+test('interactive Codex reviews replace the Orca permission preset without rewriting the prompt or MCP config', () => {
+  const launch = {
+    harness: 'codex' as const, model: 'gpt-6.2-sol', effort: 'high' as const,
+    turnFileRelPath: '.orca/relay/review.turn.md', worktreeSelector: 'id:ws-1'
+  }
+  const review = buildInteractiveLaunchPlan({ ...launch, role: 'review' })
+  const options = { agent: review.orcaAgentId, role: 'review' as const, hookCommandFlags: review.hookCommandFlags }
+  const config = `'-c' 'mcp_servers.demo.args=["connect", "--approve-for-me"]'`
+  const prompt = `'Read a maintainer'"'"'s notes about --approve-for-me.'`
+  const modelAndPrompt = `'-m' 'gpt-6.2-sol' '-c' 'model_reasoning_effort=high' ${prompt}`
+  const permissions = '--sandbox read-only -a never'
+  for (const preset of [
+    "'--approve-for-me'", '"--approve-for-me"', '--approve-for-me', '--dangerously-bypass-approvals-and-sandbox',
+    "'-a' 'on-request' '-s' 'read-only'", '--ask-for-approval=on-request --sandbox=workspace-write', ''
+  ]) {
+    const command = applyInteractiveLaunchFlags(`codex ${config} ${preset} ${modelAndPrompt}`, options)
+    assert.equal(command.trim().split(/\s+/).join(' '), `codex ${config} ${modelAndPrompt} ${permissions}`)
+  }
+  assert.equal(applyInteractiveLaunchFlags('codex -- "--approve-for-me"', options),
+    `codex ${permissions} -- "--approve-for-me"`)
+  const implement = buildInteractiveLaunchPlan({ ...launch, role: 'implement' })
+  const original = `codex '--approve-for-me' ${modelAndPrompt}`
+  assert.equal(applyInteractiveLaunchFlags(original, {
+    agent: implement.orcaAgentId, role: 'implement', hookCommandFlags: implement.hookCommandFlags
+  }), original)
 })
 
 test('applies Codex reasoning effort with the default model in both launch modes', () => {

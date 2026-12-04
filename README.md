@@ -8,14 +8,14 @@ Dorca builds on Carlos Manuel Díaz’s [Agent Relay](https://github.com/CarlosM
 
 ## Install
 
-Dorca v0.4.3 supports isolated Docker review for WSL linked worktrees whose main Git directory is on a Windows drive. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.4.3) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
+Dorca v0.4.4 launches interactive Codex reviewers with read-only access even when Orca is set to approve requests automatically. Dorca captures their verdicts from wrapped terminal output. It requires Orca 1.4.248 or later. [GitHub release](https://github.com/nurollinsiii/dorca/releases/tag/v0.4.4) · [Orca Community listing status](https://orca.dev/plugins/nurollinsiii/dorca)
 
-In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.4.3`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
+In Orca, open **Settings → Plugins → Add plugin → From a Git URL**, enter `https://github.com/nurollinsiii/dorca#v0.4.4`, then review the requested access and enable the plugin. When upgrading from v0.2.1, Orca asks for terminal control so **Stop agent** can close the contract’s interactive terminal. The public install uses the ID `nurollinsiii.dorca` and has its own settings and encrypted secret store.
 
 You can also install from the CLI.
 
 ```sh
-orca plugin install nurollinsiii/dorca@v0.4.3
+orca plugin install nurollinsiii/dorca@v0.4.4
 ```
 
 ## Quick start

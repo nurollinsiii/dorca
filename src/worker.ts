@@ -14,6 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
+  applyInteractiveLaunchFlags,
   buildCliEnv,
   buildHeadlessInvocation,
   buildInteractiveLaunchPlan,
@@ -21,6 +22,7 @@ import {
   detectInstalledHarnesses,
   discoverModelsForHarness,
   parseReviewVerdictOutput,
+  parseTerminalReviewVerdict,
   type ResolvedExecutable,
   type ModelOption,
   type RelayTurnRole
@@ -64,6 +66,7 @@ import {
   applyPlanningProposal,
   buildSuggestedCommitMessage,
   convertCounterexampleToEdgeCase,
+  recordReviewVerdict,
   createDefaultRelayContract,
   detectScopeDrift,
   parseRelayMarkdown,
@@ -605,6 +608,7 @@ interface DefaultPluginSettings {
 }
 
 interface TurnContract {
+  workspacePath?: string
   workspaceId: string
   relayId: string
   relativePath: string
@@ -1622,6 +1626,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
 
   async function launchInteractiveTurn(options: {
+    workspacePath: string
     workspaceId: string
     relayId: string
     relativePath: string
@@ -1727,6 +1732,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       startedAt: Date.now()
     }
     activeSessionContract = {
+      workspacePath: options.workspacePath,
       workspaceId: options.workspaceId,
       relayId: options.relayId,
       relativePath: options.relativePath
@@ -1744,23 +1750,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     expectedHash?: string
     notifyEditor?: boolean
   }): Promise<{ contract: RelayContract; markdown: string }> {
-    const nextPhase: RelayPhase =
-      options.verdict.verdict === 'PASS'
-        ? 'gate'
-        : options.contract.fixRound >= options.contract.maxFixRounds
-          ? 'gate'
-          : 'review'
-
-    const updated: RelayContract = {
-      ...options.contract,
-      phase: nextPhase,
-      updatedAt: new Date().toISOString(),
-      review: options.verdict,
-      handoffLog: [
-        ...options.contract.handoffLog,
-        `${new Date().toISOString()} [review] Verdict ${options.verdict.verdict}: ${options.verdict.summary}`
-      ]
-    }
+    const updated = recordReviewVerdict(options.contract, options.verdict)
     const { writtenPath, markdown } = persistContractToDisk(
       options.workspacePath,
       options.relativePath,
@@ -2017,6 +2007,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       } else {
         await publishState()
         const launch = await launchInteractiveTurn({
+          workspacePath: target.workspacePath,
           workspaceId: target.workspaceId,
           relayId: updated.id,
           relativePath: writtenPath,
@@ -2187,6 +2178,7 @@ export default async function activate(orca: OrcaWorkerApi) {
 
       // Interactive Read-Only Review Tab
       const launch = await launchInteractiveTurn({
+        workspacePath: target.workspacePath,
         workspaceId: target.workspaceId,
         relayId: reviewingContract.id,
         relativePath: writtenPath,
@@ -2200,7 +2192,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       if (launch.warning) {
         throw new Error(launch.warning)
       }
-      lastNotice = `Launched Read-Only Reviewer tab (${reviewingContract.reviewer.harness} / ${reviewingContract.reviewer.model || 'default'}). Click "Capture Verdict" when done.`
+      lastNotice = `Launched Read-Only Reviewer tab (${reviewingContract.reviewer.harness} / ${reviewingContract.reviewer.model || 'default'}). Dorca will capture the verdict when the reviewer finishes.`
       if (!continuation) {
         orca.panels.post('relay.contractUpdated', {
           relayId: reviewingContract.id,
@@ -2221,13 +2213,14 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
 
   async function handleCaptureVerdict(
-    input?: RelayCaptureVerdictInput
+    input?: RelayCaptureVerdictInput,
+    completion?: { workspaceId: string; workspacePath: string; stillCurrent: () => boolean }
   ): Promise<RelayCommandResult> {
     if (activeActionAbort) return actionInProgress()
     headlessActionContract = null
     lastError = null
     try {
-      const target = await resolveTargetContract(input)
+      const target = await resolveTargetContract(input, completion)
       let verdict: ReviewVerdict | null = input?.verdict ?? null
 
       if (!verdict && input?.rawText) {
@@ -2243,7 +2236,7 @@ export default async function activate(orca: OrcaWorkerApi) {
           terminalId: activeSession.terminalId,
           maxLines: 500
         })
-        verdict = parseReviewVerdictOutput(readRes.lines.join('\n'))
+        verdict = parseTerminalReviewVerdict(readRes.lines)
       }
 
       if (!verdict) {
@@ -2252,11 +2245,21 @@ export default async function activate(orca: OrcaWorkerApi) {
         )
       }
 
+      const raw = target.relativePath ? workspaceFile(target.workspacePath, target.relativePath, 'read') : null
+      const saved = raw === null ? null : parseRelayMarkdown(raw).contract
+      if (raw !== null && saved?.id !== target.contract.id) throw new Error('The saved contract identity changed.')
+      if (completion && (!completion.stillCurrent() || saved?.phase !== 'review')) {
+        return { ok: false, message: 'The review is no longer current.', state: await buildState() }
+      }
+      if (saved && JSON.stringify(saved.review) === JSON.stringify(verdict)) {
+        return { ok: true, message: 'Review verdict already captured.', state: await buildState() }
+      }
       const applied = await applyReviewVerdict({
         workspacePath: target.workspacePath,
         relativePath: target.relativePath,
-        contract: target.contract,
-        verdict
+        contract: input?.contract || input?.rawMarkdown ? target.contract : saved ?? target.contract,
+        verdict,
+        expectedHash: raw === null ? undefined : hashText(raw)
       })
       lastNotice = `Captured Review verdict: ${verdict.verdict}.`
       const state = await publishState(target.relativePath ?? undefined)
@@ -2338,6 +2341,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       } else {
         await publishState()
         const launch = await launchInteractiveTurn({
+          workspacePath: target.workspacePath,
           workspaceId: target.workspaceId,
           relayId: updated.id,
           relativePath: writtenPath,
@@ -2951,9 +2955,19 @@ export default async function activate(orca: OrcaWorkerApi) {
     if (!stillDone() || busy || activeActionAbort) return
     if (session.role === 'review') {
       if (!orca.host.has('terminal.read')) return
-      const result = await orca.host.call('terminal.read', { terminalId, maxLines: 500 })
-      const verdict = parseReviewVerdictOutput(result.lines.join('\n'))
-      if (verdict && stillDone()) await handleCaptureVerdict({ ...owner, verdict })
+      // A done event can arrive before the TUI has finished painting its answer.
+      for (const delay of [0, 300, 1000, 2500, 5000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+        if (!stillDone() || busy || activeActionAbort) return
+        const result = await orca.host.call('terminal.read', { terminalId, maxLines: 500 })
+        const verdict = parseTerminalReviewVerdict(result.lines)
+        if (verdict && stillDone() && owner.workspacePath) {
+          await handleCaptureVerdict({ ...owner, verdict }, {
+            workspaceId: owner.workspaceId, workspacePath: owner.workspacePath, stillCurrent: stillDone
+          })
+          return
+        }
+      }
     } else if (!autoReviewedTerminals.has(terminalId)) {
       const { contract } = await resolveTargetContract(owner)
       if (stillDone() && !busy && !activeActionAbort && contract.autoReview &&
@@ -3008,12 +3022,9 @@ export default async function activate(orca: OrcaWorkerApi) {
       return next(event)
     }
 
-    const extra = launchMeta.hookCommandFlags
-      .map((arg) => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg))
-      .join(' ')
     return next({
       ...event,
-      command: `${event.command} ${extra}`
+      command: applyInteractiveLaunchFlags(event.command, launchMeta)
     })
   })
 

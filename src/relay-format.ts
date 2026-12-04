@@ -114,6 +114,18 @@ export function applyPlanningProposal(
   }
 }
 
+export function recordReviewVerdict(contract: RelayContract, review: ReviewVerdict): RelayContract {
+  const now = new Date().toISOString()
+  const atGate = review.verdict === 'PASS' || contract.fixRound >= contract.maxFixRounds
+  return {
+    ...contract,
+    phase: atGate ? 'gate' : 'review',
+    updatedAt: now,
+    review,
+    handoffLog: [...contract.handoffLog, `${now} [review] Verdict ${review.verdict}: ${review.summary}`]
+  }
+}
+
 export function createEmptyCounterexample(): ReviewCounterexample {
   return {
     input: '',

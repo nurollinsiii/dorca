@@ -803,7 +803,7 @@ export function buildInteractiveLaunchPlan(options: {
   } else if (harness === 'claude' && isReview) {
     hookCommandFlags.push('--permission-mode', 'plan')
   } else if (harness === 'codex') {
-    if (isReview) hookCommandFlags.push('--sandbox', 'read-only')
+    if (isReview) hookCommandFlags.push('--sandbox', 'read-only', '-a', 'never')
     // Orca requires a model with --effort. Codex can override effort on its own.
     if (!model && effort !== 'default') {
       hookCommandFlags.push('-c', `model_reasoning_effort=${effort}`)
@@ -816,6 +816,46 @@ export function buildInteractiveLaunchPlan(options: {
     cliArgs,
     hookCommandFlags
   }
+}
+
+// Orca supplies a shell-quoted command to the launch hook. Match a whole argument,
+// including adjacent quoted fragments, so config values and the prompt stay verbatim.
+const launchArgument = /(?:'[^']*'|"(?:[\\`][\s\S]|[^"\\`])*"|[\\`][\s\S]|[^\s'"\\`])+/g
+const codexPermissionPresets = new Set([
+  '--approve-for-me', '--not-so-yolo', '--full-auto', '--dangerously-bypass-approvals-and-sandbox', '--yolo'
+])
+
+export function applyInteractiveLaunchFlags(
+  command: string,
+  launch: { agent: string; role: RelayTurnRole; hookCommandFlags: string[] }
+): string {
+  if (!launch.hookCommandFlags.length) return command
+  const flags = launch.hookCommandFlags
+    .map((arg) => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg))
+    .join(' ')
+  if (launch.agent !== 'codex' || launch.role !== 'review') return `${command} ${flags}`
+
+  let skipPolicyValue = false
+  let endOfOptions = false
+  const cleaned = command.replace(launchArgument, (raw) => {
+    if (endOfOptions) return raw
+    const word = raw.replace(/^(['"])(.*)\1$/s, '$2')
+    if (word === '--') {
+      endOfOptions = true
+      return `${flags} ${raw}`
+    }
+    if (skipPolicyValue) {
+      skipPolicyValue = false
+      return ''
+    }
+    if (['-a', '--ask-for-approval', '-s', '--sandbox'].includes(word)) {
+      skipPolicyValue = true
+      return ''
+    }
+    if (codexPermissionPresets.has(word) || /^(?:--ask-for-approval|--sandbox|-a|-s)=/.test(word)) return ''
+    return raw
+  })
+  return endOfOptions ? cleaned : `${cleaned} ${flags}`
 }
 
 function tryParseJsonObject(raw: string): Record<string, unknown> | null {
@@ -937,4 +977,20 @@ export function parseReviewVerdictOutput(rawStdout: string): ReviewVerdict | nul
   }
 
   return null
+}
+
+/** Orca reads displayed terminal rows, which can wrap a single JSON string across lines. */
+export function parseTerminalReviewVerdict(lines: string[]): ReviewVerdict | null {
+  const text = sanitizeMultilineOutput(lines.join('\n'), 120_000)
+  const rows = text.split('\n')
+  const lastReply = rows.findLastIndex(row => /^\s*•\s/.test(row))
+  // Codex also shows earlier commands, tool output and an input prompt in the same snapshot.
+  const reply = lastReply < 0 ? text : rows.slice(lastReply).join('\n')
+    .replace(/^\s*•\s+/, '').split(/^\s*›/m, 1)[0]!
+  const parsed = parseReviewVerdictOutput(reply)
+  if (parsed) return parsed
+  const candidate = extractVerdictCandidateString(reply)
+  const unwrapped = candidate.replace(/[^\S\n]*\n\s*/g, ' ')
+  const obj = tryParseJsonObject(unwrapped)
+  return obj ? coerceVerdictObject(obj) : null
 }
