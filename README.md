@@ -56,9 +56,9 @@ The verification result shows the test exit code. The review adds the failing in
 
 ### Follow a run
 
-Green **Working** shows the active stage and lets you stop the run. Red **Attention needed** shows a failure or stopped run and the action available next.
+During planning, green **Working** shows the assigned task, turn, model, and start time. Open **Agent contributions** to read a completed turn, including from the link in **Handoff Log**. Red **Attention needed** shows a failure or stopped run and the action available next.
 
-![Green planning stage showing turn one of three and a Stop run button](./assets/dorca-progress-running.png)
+![Green planning stage showing the agent checking the draft against the repository, the turn start time, and a Stop run button](./assets/dorca-progress-running.png)
 
 ![Red review failure showing the finding summary and a button to convert the counterexample and fix it](./assets/dorca-progress-failed.png)
 

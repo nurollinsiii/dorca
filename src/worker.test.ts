@@ -183,6 +183,7 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
     assert.equal(awaitingAnswer.ok, true)
     assert.equal(awaitingAnswer.state.planningProgress?.status, 'clarification')
     assert.deepEqual(awaitingAnswer.state.planningProgress?.clarificationQuestions, [legacyQuestion, choiceQuestion])
+    assert.equal(awaitingAnswer.state.planningProgress?.contributions[0]?.activity, 'Tracing current behavior and drafting the plan')
     assert.deepEqual(providers, ['claude'])
     assert.match((await worker.request('relay.runPlanning', input)).message, /Answer the draft questions/)
     const answers = [
@@ -207,6 +208,7 @@ test('sequential planning resumes after a failed turn, refines the plan and gate
     const resumed = await worker.request('relay.runPlanning', input)
     assert.equal(resumed.ok, true)
     assert.equal(resumed.state.planningProgress?.status, 'ready')
+    assert.equal(resumed.state.planningProgress?.contributions.at(-1)?.activity, 'Preparing the final plan for approval')
     assert.deepEqual(providers, ['claude', 'agy', 'agy', 'codex'])
     assert.match(notesReceived[2]!, /Finding from turn 1/)
     assert.ok(notesReceived[2]!.includes(writtenAnswer))

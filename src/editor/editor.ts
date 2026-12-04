@@ -650,11 +650,11 @@ function buildPlanningCard(
   }
 
   if (progress?.contributions.length) {
-    card.append(el('details', {},
-      el('summary', {}, `Agent contributions (${progress.contributions.length})`),
-      ...progress.contributions.map(({ agent, notes, elapsedMs }, index) =>
+    card.append(el('details', { id: 'relay-plan-contributions' },
+      el('summary', { id: 'relay-plan-history' }, `Agent contributions (${progress.contributions.length})`),
+      ...progress.contributions.map(({ agent, activity, notes, elapsedMs }, index) =>
         el('details', { class: 'relay-plan-turn' },
-          el('summary', {}, `Turn ${index + 1} · ${planningAgentLabel(agent)} · ${Math.ceil(elapsedMs / 1000)}s`),
+          el('summary', {}, [`Turn ${index + 1}`, activity, planningAgentLabel(agent), `${Math.ceil(elapsedMs / 1000)}s`].filter(Boolean).join(' · ')),
           el('pre', { class: 'relay-plan-text' }, notes)))))
   }
   return card
@@ -1302,6 +1302,15 @@ function render(workflowOnly = false): void {
       'div',
       { class: 'relay-card' },
       el('strong', {}, 'Handoff Log'),
+      contract.phase === 'plan' && contract.planning && !planningApproved
+        ? el('div', { class: 'relay-meta' }, 'Plan approval is recorded here. Each completed planning turn appears under Agent contributions.') : null,
+      contract.phase === 'plan' && progress?.contributions.length
+        ? el('div', { class: 'relay-actions' }, workflowButton(
+          `View ${progress.contributions.length} completed planning ${progress.contributions.length === 1 ? 'turn' : 'turns'}`, () => {
+            const details = document.querySelector<HTMLDetailsElement>('#relay-plan-contributions')
+            if (details) details.open = true
+            revealWorkflowField('relay-plan-history')
+          })) : null,
       el(
         'ul',
         { class: 'relay-log' },

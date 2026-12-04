@@ -27,32 +27,32 @@ export const DEFAULT_PLANNING: PlanningConfig = {
   synthesizer: { harness: 'codex', model: 'gpt-6.2-astra', effort: 'max' }
 }
 
-type PlanningStep = { slot: PlanningSlot; task: string }
+type PlanningStep = { slot: PlanningSlot; activity: string; task: string }
 
 const FINAL_PLAN_TASK = 'Synthesize the final implementation plan. Include ordered changes, specific files or symbols, edge cases, verification, and any unresolved decisions for the human.'
 const DRAFT_PLAN_TASK = 'Trace the current behavior from its entry point through the relevant code and existing tests. Identify what can be reused, what must change, and which assumptions need evidence.'
 const CRITIQUE_PLAN_TASK = 'Independently trace the affected path in the repository. Check that the draft achieves the goal, reuses working behavior, and covers edge cases and verification. Identify simpler changes or avoidable runtime and maintenance costs when they matter.'
 
 const REFINEMENT_STEPS: readonly PlanningStep[] = [
-  { slot: 'drafter', task: 'Revise the proposal using the human feedback and the previous synthesis.' },
-  { slot: 'critic', task: `${CRITIQUE_PLAN_TASK} Check the revision against the human feedback and flag any regressions.` },
-  { slot: 'synthesizer', task: 'Produce the final revised implementation plan. Reconcile the feedback and critiques.' }
+  { slot: 'drafter', activity: 'Revising the plan from your feedback', task: 'Revise the proposal using the human feedback and the previous synthesis.' },
+  { slot: 'critic', activity: 'Checking the revision against your feedback', task: `${CRITIQUE_PLAN_TASK} Check the revision against the human feedback and flag any regressions.` },
+  { slot: 'synthesizer', activity: 'Preparing the revised plan for approval', task: 'Produce the final revised implementation plan. Reconcile the feedback and critiques.' }
 ]
 
 const PLANNING_STEPS: readonly PlanningStep[] = [
-  { slot: 'drafter', task: DRAFT_PLAN_TASK },
-  { slot: 'critic', task: CRITIQUE_PLAN_TASK },
-  { slot: 'drafter', task: 'Respond to the critique and revise the plan. Explain which disagreements the evidence resolved.' },
-  { slot: 'critic', task: 'Recheck the revised plan and identify remaining disagreements, missing edge cases, and verification gaps.' },
-  { slot: 'synthesizer', task: 'Join as a fresh third perspective. Verify important claims and recommend how to resolve remaining disagreements.' },
-  { slot: 'drafter', task: 'Revise the proposal in light of the third perspective. Keep unresolved tradeoffs visible.' },
-  { slot: 'critic', task: 'Check the revised proposal against the goal, scope, edge cases, and repository evidence one last time.' },
-  { slot: 'synthesizer', task: FINAL_PLAN_TASK }
+  { slot: 'drafter', activity: 'Tracing current behavior and drafting the plan', task: DRAFT_PLAN_TASK },
+  { slot: 'critic', activity: 'Checking the draft against the repository', task: CRITIQUE_PLAN_TASK },
+  { slot: 'drafter', activity: 'Revising the draft after critique', task: 'Respond to the critique and revise the plan. Explain which disagreements the evidence resolved.' },
+  { slot: 'critic', activity: 'Checking the revision for edge cases and verification gaps', task: 'Recheck the revised plan and identify remaining disagreements, missing edge cases, and verification gaps.' },
+  { slot: 'synthesizer', activity: 'Verifying disputed claims with a fresh review', task: 'Join as a fresh third perspective. Verify important claims and recommend how to resolve remaining disagreements.' },
+  { slot: 'drafter', activity: 'Revising the proposal after independent review', task: 'Revise the proposal in light of the third perspective. Keep unresolved tradeoffs visible.' },
+  { slot: 'critic', activity: 'Checking the final scope, edge cases, and evidence', task: 'Check the revised proposal against the goal, scope, edge cases, and repository evidence one last time.' },
+  { slot: 'synthesizer', activity: 'Preparing the final plan for approval', task: FINAL_PLAN_TASK }
 ]
 
 const FOCUSED_STEPS: readonly PlanningStep[] = [
   PLANNING_STEPS[0]!,
-  { slot: 'critic', task: `${CRITIQUE_PLAN_TASK} Mark the assessment as "agree" only after citing the files or symbols you checked and resolving material gaps. Otherwise mark "changes_needed".` },
+  { slot: 'critic', activity: 'Checking the draft and deciding whether it needs revision', task: `${CRITIQUE_PLAN_TASK} Mark the assessment as "agree" only after citing the files or symbols you checked and resolving material gaps. Otherwise mark "changes_needed".` },
   PLANNING_STEPS[2]!,
   PLANNING_STEPS.at(-1)!
 ]
@@ -67,16 +67,16 @@ export function getPlanningSteps(config: PlanningConfig, refinement = false, ski
   if (!config.critic.disabled) {
     return [draft, steps[1]!, {
       slot: 'drafter',
-      task: `Evaluate the critic's findings and resolve them against the repository evidence. ${FINAL_PLAN_TASK}`
+      activity: 'Resolving the critique and preparing the final plan', task: `Evaluate the critic's findings and resolve them against the repository evidence. ${FINAL_PLAN_TASK}`
     }]
   }
   if (!config.synthesizer.disabled) {
     return [draft, {
       slot: 'synthesizer',
-      task: `Independently verify the draft against the repository. Resolve discrepancies and surface remaining tradeoffs. ${FINAL_PLAN_TASK}`
+      activity: 'Verifying the draft and preparing the final plan', task: `Independently verify the draft against the repository. Resolve discrepancies and surface remaining tradeoffs. ${FINAL_PLAN_TASK}`
     }]
   }
-  return [{ slot: 'drafter', task: `${draft.task} ${FINAL_PLAN_TASK}` }]
+  return [{ slot: 'drafter', activity: 'Preparing the plan for approval', task: `${draft.task} ${FINAL_PLAN_TASK}` }]
 }
 
 /** Older saved checkpoints and planner replies contain plain question strings. */
@@ -123,6 +123,7 @@ interface PlanningOutput {
 }
 
 export interface PlanningContribution {
+  activity?: string
   agent: PlanningAgent
   notes: string
   elapsedMs: number
@@ -138,6 +139,7 @@ export interface PlanningProgress {
   proposalToken?: string
   clarificationQuestions?: PlanningQuestion[]
   currentAgent?: PlanningAgent
+  currentActivity?: string
   startedAt?: number
   error?: string
 }
